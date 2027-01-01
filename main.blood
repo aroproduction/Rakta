@@ -27,6 +27,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { 
             return 0u8
         }
     }
-    rakta.uci.uci_loop()?
+    provide { std.tasks.PoolTasks } {
+        rakta.uci.uci_loop()?
+    }
     0u8
 }

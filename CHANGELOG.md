@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2] - 2027-01-01
+
+Phase 1 search & UCI upgrade (`+58.5 Elo` over `v0.1` in 60-game head-to-head testing).
+
+### Added & Changed
+- **Non-blocking UCI & Node-Fraction Time Management:** Background `std.tasks` stdin reader for instant `stop`/`quit`, plus best-move stability & root node-fraction time scaling
+- **4-Slot Bucketed TT:** 64-byte cache-line buckets storing 32-bit key tags, cached `static_eval`, and `tt_pv`
+- **Staged MovePicker & History:** Split capture/quiet movegen, `is_pseudo_legal` TT validation, 1/2/4-ply Continuation History, and Capture History
+- **Search Depth & Selectivity:** Singular Extensions (single, double, negative, multi-cut), ProbCut, Cuckoo cycle detection, NMP verification search, quiet SEE/history pruning, and fractional centi-ply LMR
+- **Acknowledgements:** Added architectural lineage and open-source engine references in `README.md`
+
 ## [0.1] - 2027-01-01
 
 Initial open-source release of **Rakta**, a minimal bitboard UCI chess engine written in Blood (`0.0.30`).

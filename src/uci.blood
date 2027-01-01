@@ -193,7 +193,8 @@ fn handle_setoption(mut s: rakta.search.Search, tokens: [str]) {
 pub fn run_bench(depth: i32) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let s = rakta.search.Search.new(16)
     let b = rakta.board.Board.new(s.z, s.pt)
-    let stop_req = std.sync.Atomic.new(false)
+    let stop_req = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move stop_req)
     let timer = std.time.Timer.start()
     let total_nodes: u64 = 0
     for i in 0..8 {
@@ -232,60 +233,95 @@ fn split_tokens(line: str) -> Vec<str> {
     out_toks
 }
 
-pub fn uci_loop() needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn uci_loop() needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let s = rakta.search.Search.new(64)
     let b = rakta.board.Board.new(s.z, s.pt)
-    let stop_req = std.sync.Atomic.new(false)
-    let reader = std.io.StdinLineReader.new(std.io.Options.default())
+    let stop_req = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move stop_req)
 
-    loop {
-        let line_opt = reader.next_line() catch {
-            std.sys.IoError { .. } => .None,
-            std.Malformed { .. } => .None,
-            std.io.TooLong { .. } => .None,
+    let ch = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move ch)
+    let sink = std.sync.Channel.sink(ch)
+    defer std.sync.Sink.release(move sink)
+
+    scope {
+        let reader_task = fork {
+            let reader_stop = stop_req.share()
+            let reader_sink = sink.share()
+            defer std.sync.Shared.release_atomic(move reader_stop)
+            defer std.sync.Sink.release(move reader_sink)
+            let reader = std.io.StdinLineReader.new(std.io.Options.default())
+            loop {
+                let line_opt = reader.next_line() catch {
+                    std.sys.IoError { .. } => .None,
+                    std.Malformed { .. } => .None,
+                    std.io.TooLong { .. } => .None,
+                }
+                let .Some(line) = line_opt else {
+                    reader_sink.close()
+                    break
+                }
+                let trimmed = line.trim()
+                if trimmed == "stop" {
+                    std.sync.Shared.with(reader_stop) { a => a.store(true, .Release) }
+                    continue
+                }
+                if trimmed == "quit" {
+                    std.sync.Shared.with(reader_stop) { a => a.store(true, .Release) }
+                    let _ = reader_sink.send("quit")
+                    reader_sink.close()
+                    break
+                }
+                let sent = reader_sink.send(trimmed)
+                if sent.is_err() { break }
+            }
         }
-        let .Some(line) = line_opt else { break }
-        let tokens = split_tokens(line)
-        if tokens.len() == 0 { continue }
+        defer std.tasks.Task.join_ok(move reader_task)
 
-        let cmd = tokens[0]
-        if cmd == "uci" {
-            out("id name Rakta 0.1\n")?
-            out("id author Aritra\n")?
-            out("option name Hash type spin default 64 min 1 max 1024\n")?
-            out("option name Threads type spin default 1 min 1 max 1\n")?
-            out("uciok\n")?
-        } else if cmd == "isready" {
-            out("readyok\n")?
-        } else if cmd == "ucinewgame" {
-            b.set_fen(rakta.board.START_FEN, s.z, s.pt)
-            s.clear_state()
-        } else if cmd == "setoption" {
-            handle_setoption(mut s, tokens)
-        } else if cmd == "position" {
-            handle_position(mut b, s, tokens)
-        } else if cmd == "go" {
-            stop_req.store(false, .Relaxed)
-            let limits = compute_limits(b, tokens)
-            let res = s.think(mut b, limits, stop_req, true)?
-            out("bestmove ${res.best_move.to_uci()}\n")?
-        } else if cmd == "stop" {
-            stop_req.store(true, .Release)
-        } else if cmd == "perft" {
-            let d = if tokens.len() > 1 { parse_u64_or(tokens[1], 5) } else { 5 }
-            let timer = std.time.Timer.start()
-            let nodes = rakta.movegen.perft(mut b, s.att, s.z, s.pt, d)
-            let ms = timer.elapsed_ms()
-            let t = if ms == 0 { 1 } else { ms }
-            out("perft($d) = $nodes in $ms ms (${(nodes * 1000) / t} nps)\n")?
-        } else if cmd == "bench" {
-            let d = if tokens.len() > 1 { parse_i64_or(tokens[1], 7).to_i32() } else { 7i32 }
-            run_bench(d)?
-        } else if cmd == "eval" {
-            let sc = rakta.eval.evaluate(b, s.att)
-            out("eval: $sc cp\n")?
-        } else if cmd == "quit" {
-            break
+        loop {
+            let line = ch.recv() catch {
+                std.sync.ChannelClosed => break,
+            }
+            let tokens = split_tokens(line)
+            if tokens.len() == 0 { continue }
+
+            let cmd = tokens[0]
+            if cmd == "uci" {
+                out("id name Rakta 0.2\n")?
+                out("id author Aritra\n")?
+                out("option name Hash type spin default 64 min 1 max 1024\n")?
+                out("option name Threads type spin default 1 min 1 max 1\n")?
+                out("uciok\n")?
+            } else if cmd == "isready" {
+                out("readyok\n")?
+            } else if cmd == "ucinewgame" {
+                b.set_fen(rakta.board.START_FEN, s.z, s.pt)
+                s.clear_state()
+            } else if cmd == "setoption" {
+                handle_setoption(mut s, tokens)
+            } else if cmd == "position" {
+                handle_position(mut b, s, tokens)
+            } else if cmd == "go" {
+                std.sync.Shared.with(stop_req) { a => a.store(false, .Release) }
+                let limits = compute_limits(b, tokens)
+                let res = s.think(mut b, limits, stop_req, true)?
+                out("bestmove ${res.best_move.to_uci()}\n")?
+            } else if cmd == "perft" {
+                let d = if tokens.len() > 1 { parse_u64_or(tokens[1], 5) } else { 5 }
+                let timer = std.time.Timer.start()
+                let nodes = rakta.movegen.perft(mut b, s.att, s.z, s.pt, d)
+                let ms = timer.elapsed_ms()
+                let t = if ms == 0 { 1 } else { ms }
+                out("perft($d) = $nodes in $ms ms (${(nodes * 1000) / t} nps)\n")?
+            } else if cmd == "bench" {
+                let d = if tokens.len() > 1 { parse_i64_or(tokens[1], 7).to_i32() } else { 7i32 }
+                run_bench(d)?
+            } else if cmd == "eval" {
+                let sc = rakta.eval.evaluate(b, s.att)
+                out("eval: $sc cp\n")?
+            } else if cmd == "quit" {
+                break
+            }
         }
     }
 }

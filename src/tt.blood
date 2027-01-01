@@ -4,43 +4,54 @@ pub const BOUND_NONE: u8 = 0u8
 pub const BOUND_EXACT: u8 = 1u8
 pub const BOUND_LOWER: u8 = 2u8
 pub const BOUND_UPPER: u8 = 3u8
+pub const EVAL_NONE: i16 = -32000i16
 
 @derive(Copy, Eq)
 pub struct TTEntry {
-    pub key: u64,
+    pub key32: u32,
     pub mv: u32,
     pub score: i16,
+    pub eval: i16,
     pub depth: u8,
     pub meta: u8,
+    pub pad: u16,
 }
 
-const EMPTY_ENTRY: TTEntry = TTEntry {
-    key: 0u64,
+pub const EMPTY_ENTRY: TTEntry = TTEntry {
+    key32: 0u32,
     mv: 0u32,
     score: 0i16,
+    eval: EVAL_NONE,
     depth: 0u8,
     meta: 0u8,
+    pad: 0u16,
 }
 
 @inline
-fn entry_bound(meta: u8) -> u8 { meta & 3u8 }
+pub fn entry_bound(meta: u8) -> u8 { meta & 3u8 }
 
 @inline
-fn entry_age(meta: u8) -> u8 { meta >> 2u8 }
+pub fn entry_tt_pv(meta: u8) -> bool { (meta & 4u8) != 0u8 }
 
 @inline
-fn pack_meta(bound: u8, age: u8) -> u8 { (bound & 3u8) | ((age & 63u8) << 2u8) }
+fn entry_age(meta: u8) -> u8 { meta >> 3u8 }
+
+@inline
+fn pack_meta(bound: u8, tt_pv: bool, age: u8) -> u8 {
+    let pv_bit: u8 = if tt_pv { 4u8 } else { 0u8 }
+    (bound & 3u8) | pv_bit | ((age & 31u8) << 3u8)
+}
 
 pub struct TransTable {
     pub entries: Vec<TTEntry>,
-    pub mask: u64,
+    pub bucket_mask: u64,
     pub age: u8,
 }
 
 pub fn TransTable.new(mb: u64) -> TransTable {
     let tt = TransTable {
         entries: Vec.new(),
-        mask: 0u64,
+        bucket_mask: 0u64,
         age: 0u8,
     }
     tt.resize(mb)
@@ -49,13 +60,14 @@ pub fn TransTable.new(mb: u64) -> TransTable {
 
 pub fn TransTable.resize(mut tt: TransTable, mb: u64) {
     let bytes = mb * 1024 * 1024
-    let raw_count = bytes / 16
-    let count: u64 = 1024
-    while (count * 2) <= raw_count {
-        count *= 2
+    // 4 entries x 16 bytes = 64 bytes per bucket
+    let raw_buckets = bytes / 64
+    let buckets: u64 = 256
+    while (buckets * 2) <= raw_buckets {
+        buckets *= 2
     }
-    tt.entries = Vec.filled(count, EMPTY_ENTRY)
-    tt.mask = count - 1
+    tt.entries = Vec.filled(buckets * 4, EMPTY_ENTRY)
+    tt.bucket_mask = buckets - 1
     tt.age = 0u8
 }
 
@@ -67,7 +79,7 @@ pub fn TransTable.clear(mut tt: TransTable) {
 }
 
 pub fn TransTable.new_search(mut tt: TransTable) {
-    tt.age = (tt.age + 1u8) & 63u8
+    tt.age = (tt.age + 1u8) & 31u8
 }
 
 @inline
@@ -96,8 +108,16 @@ pub fn score_from_tt(score: i16, ply: u64) -> i32 {
 }
 
 @inline
-pub fn TransTable.probe(tt: TransTable, key: u64) -> TTEntry {
-    tt.entries[key & tt.mask]
+pub fn TransTable.probe(tt: TransTable, key: u64) -> (bool, TTEntry) {
+    let k32 = (key >> 32).to_u32()
+    let base = (key & tt.bucket_mask) * 4
+    for i in 0..4 {
+        let e = tt.entries[base + i]
+        if (e.meta & 3u8) != BOUND_NONE && e.key32 == k32 {
+            return (true, e)
+        }
+    }
+    (false, EMPTY_ENTRY)
 }
 
 pub fn TransTable.store(
@@ -105,31 +125,65 @@ pub fn TransTable.store(
     key: u64,
     mv: rakta.types.Move,
     score: i32,
+    static_eval: i16,
     depth: i32,
     bound: u8,
+    tt_pv: bool,
     ply: u64,
 ) {
-    let idx = key & tt.mask
-    let old = tt.entries[idx]
+    let k32 = (key >> 32).to_u32()
+    let base = (key & tt.bucket_mask) * 4
     let d: u8 = if depth <= 0 { 0u8 } else if depth > 255 { 255u8 } else { depth.to_u8() }
 
-    let replace = old.key == 0u64
-        || old.key == key
-        || entry_age(old.meta) != tt.age
-        || bound == BOUND_EXACT
-        || (d.to_i32() + 2i32) >= old.depth.to_i32()
+    let replace_idx: u64 = base
+    let best_quality: i32 = 1_000_000i32
+    let matched = false
 
-    if !replace { return }
+    for i in 0..4 {
+        let idx = base + i
+        let e = tt.entries[idx]
+        let eb = e.meta & 3u8
+        if eb == BOUND_NONE {
+            replace_idx = idx
+            break
+        }
+        if e.key32 == k32 {
+            replace_idx = idx
+            matched = true
+            break
+        }
+        let age_diff = ((tt.age.to_i32() - entry_age(e.meta).to_i32()) & 31i32)
+        let quality = e.depth.to_i32() - age_diff * 8i32
+        if quality < best_quality {
+            best_quality = quality
+            replace_idx = idx
+        }
+    }
 
-    // Preserve existing move on same-key miss if new move is NONE
-    let final_mv = if mv.raw == 0u32 && old.key == key { old.mv } else { mv.raw }
+    let old = tt.entries[replace_idx]
+    if matched && (old.meta & 3u8) != BOUND_NONE {
+        if bound != BOUND_EXACT
+            && entry_age(old.meta) == tt.age
+            && (d.to_i32() + 3i32) < old.depth.to_i32() {
+            if old.mv == 0u32 && mv.raw != 0u32 {
+                tt.entries[replace_idx].mv = mv.raw
+            }
+            return
+        }
+    }
 
-    tt.entries[idx] = TTEntry {
-        key: key,
+    let final_mv = if mv.raw == 0u32 && matched { old.mv } else { mv.raw }
+    let final_eval = if static_eval == EVAL_NONE && matched { old.eval } else { static_eval }
+    let final_pv = tt_pv || (matched && entry_tt_pv(old.meta))
+
+    tt.entries[replace_idx] = TTEntry {
+        key32: k32,
         mv: final_mv,
         score: score_to_tt(score, ply),
+        eval: final_eval,
         depth: d,
-        meta: pack_meta(bound, tt.age),
+        meta: pack_meta(bound, final_pv, tt.age),
+        pad: 0u16,
     }
 }
 
@@ -139,21 +193,23 @@ pub fn TransTable.hashfull(tt: TransTable) -> u64 {
     let used: u64 = 0
     for i in 0..sample {
         let e = tt.entries[i]
-        if e.key != 0u64 && entry_age(e.meta) == tt.age {
+        if (e.meta & 3u8) != BOUND_NONE && entry_age(e.meta) == tt.age {
             used += 1
         }
     }
     (used * 1000) / sample
 }
 
-test "tt store, probe, and mate score normalization" {
+test "bucketed tt store, probe, and static eval caching" {
     let tt = TransTable.new(1)
     let m = rakta.types.Move.make(12, 28, rakta.types.PAWN, rakta.types.NO_PIECE, rakta.types.NO_PIECE, rakta.types.FLAG_DOUBLE_PUSH)
     let key: u64 = 0x123456789abcdef0u64
-    tt.store(key, m, 28995i32, 6i32, BOUND_EXACT, 5)
-    let hit = tt.probe(key)
-    assert hit.key == key
+    tt.store(key, m, 28995i32, 35i16, 6i32, BOUND_EXACT, true, 5)
+    let (ok, hit) = tt.probe(key)
+    assert ok
     assert hit.mv == m.raw
+    assert hit.eval == 35i16
+    assert entry_tt_pv(hit.meta)
     assert score_from_tt(hit.score, 5) == 28995i32
     assert score_from_tt(hit.score, 3) == 28997i32
 }

@@ -1,0 +1,152 @@
+namespace rakta.cuckoo
+
+const TABLE_SIZE: u64 = 8192
+const TABLE_MASK: u64 = 8191
+
+@inline
+fn h1(key: u64) -> u64 { key & TABLE_MASK }
+
+@inline
+fn h2(key: u64) -> u64 { (key >> 16) & TABLE_MASK }
+
+pub struct CuckooTable {
+    pub keys: Vec<u64>,
+    pub moves: Vec<u32>,
+    pub between: Vec<u64>,
+}
+
+fn compute_between(s1: u64, s2: u64, att: rakta.attacks.Attacks) -> u64 requires s1 < 64 && s2 < 64 {
+    if s1 == s2 { return 0u64 }
+    let r_att = att.rook(s1, 1u64 << s2) & att.rook(s2, 1u64 << s1)
+    if (att.rook(s1, 0u64) & (1u64 << s2)) != 0 {
+        return r_att
+    }
+    let b_att = att.bishop(s1, 1u64 << s2) & att.bishop(s2, 1u64 << s1)
+    if (att.bishop(s1, 0u64) & (1u64 << s2)) != 0 {
+        return b_att
+    }
+    0u64
+}
+
+pub fn CuckooTable.new(z: rakta.zobrist.Zobrist, att: rakta.attacks.Attacks) -> CuckooTable {
+    let keys = Vec.filled(TABLE_SIZE, 0u64)
+    let moves = Vec.filled(TABLE_SIZE, 0u32)
+    let between = Vec.filled(4096, 0u64)
+
+    for s1 in 0..64 {
+        for s2 in 0..64 {
+            between[s1 * 64 + s2] = compute_between(s1, s2, att)
+        }
+    }
+
+    let count: u64 = 0
+    for c in 0..2 {
+        for p in 1..6 {
+            for s1 in 0..64 {
+                for s2 in (s1 + 1)..64 {
+                    let reaches = match p {
+                        1 => (att.knight[s1] & (1u64 << s2)) != 0,
+                        2 => (att.bishop(s1, 0u64) & (1u64 << s2)) != 0,
+                        3 => (att.rook(s1, 0u64) & (1u64 << s2)) != 0,
+                        4 => ((att.rook(s1, 0u64) | att.bishop(s1, 0u64)) & (1u64 << s2)) != 0,
+                        5 => (att.king[s1] & (1u64 << s2)) != 0,
+                        _ => false,
+                    }
+                    if reaches {
+                        let key = z.piece_key(c * 6 + p, s1) ^ z.piece_key(c * 6 + p, s2) ^ z.side
+                        let mv = (s1.to_u32()) | (s2.to_u32() << 6u32)
+                        let slot = h1(key)
+                        let cur_key = key
+                        let cur_mv = mv
+                        loop {
+                            let existing = keys[slot]
+                            if existing == 0u64 {
+                                keys[slot] = cur_key
+                                moves[slot] = cur_mv
+                                count += 1
+                                break
+                            }
+                            let ex_mv = moves[slot]
+                            keys[slot] = cur_key
+                            moves[slot] = cur_mv
+                            cur_key = existing
+                            cur_mv = ex_mv
+                            let s_a = h1(cur_key)
+                            let s_b = h2(cur_key)
+                            slot = if slot == s_a { s_b } else { s_a }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    CuckooTable { keys: keys, moves: moves, between: between }
+}
+
+pub fn CuckooTable.has_upcoming_repetition(ct: CuckooTable, b: rakta.board.Board, ply: u64) -> bool {
+    let fifty = b.fifty.to_u64()
+    let end = if fifty < b.hply { fifty } else { b.hply }
+    if end < 3 { return false }
+
+    let n = b.history.len()
+    if n < end { return false }
+
+    let other_occ = b.occ[b.side ^ 1]
+    let d: u64 = 3
+    while d <= end {
+        let prev_hash = b.history[n - d].hash
+        let diff = b.hash ^ prev_hash
+        let slot = h1(diff)
+        let matched = ct.keys[slot] == diff
+        if !matched {
+            slot = h2(diff)
+            matched = ct.keys[slot] == diff
+        }
+        if matched {
+            let mv = ct.moves[slot]
+            let s1 = (mv & 63u32).to_u64()
+            let s2 = ((mv >> 6u32) & 63u32).to_u64()
+            if ((b.all_occ ^ (1u64 << s1) ^ (1u64 << s2)) & ct.between[s1 * 64 + s2]) == 0 {
+                if d < ply {
+                    return true
+                }
+                // If earlier than root, check it isn't blocked/captured on the destination
+                let occ_s1 = (b.all_occ & (1u64 << s1)) != 0
+                let occ_s2 = (b.all_occ & (1u64 << s2)) != 0
+                if occ_s1 != occ_s2 {
+                    let sq_piece = if occ_s1 { s1 } else { s2 }
+                    if (other_occ & (1u64 << sq_piece)) == 0 {
+                        // One cycle before root exists; search tree can repeat at least once
+                        // Wait until d < ply for true 2-fold inside search, or return true only on 3-fold.
+                        // Keep conservative: only return true when cycle reaches back inside search tree (d < ply).
+                    }
+                }
+            }
+        }
+        d += 2
+    }
+    false
+}
+
+test "cuckoo detects upcoming repetition inside search tree" {
+    let att = rakta.attacks.Attacks.new()
+    let z = rakta.zobrist.Zobrist.new()
+    let pt = rakta.pesto.PestoTables.new()
+    let ct = CuckooTable.new(z, att)
+    let b = rakta.board.Board.new(z, pt)
+
+    // Nf3 Nf6 Ng1 (3 plies inside search: b.ply=3, White knight can return Ng1->Nf3 or Black Ng8->Nf6->Ng8)
+    let nf3 = rakta.types.Move.make(6, 21, rakta.types.KNIGHT, rakta.types.NO_PIECE, rakta.types.NO_PIECE, rakta.types.FLAG_NONE)
+    let nf6 = rakta.types.Move.make(62, 45, rakta.types.KNIGHT, rakta.types.NO_PIECE, rakta.types.NO_PIECE, rakta.types.FLAG_NONE)
+    let ng1 = rakta.types.Move.make(21, 6, rakta.types.KNIGHT, rakta.types.NO_PIECE, rakta.types.NO_PIECE, rakta.types.FLAG_NONE)
+    let ng8 = rakta.types.Move.make(45, 62, rakta.types.KNIGHT, rakta.types.NO_PIECE, rakta.types.NO_PIECE, rakta.types.FLAG_NONE)
+
+    assert b.make_move(nf3, att, z, pt)
+    assert b.make_move(nf6, att, z, pt)
+    assert b.make_move(ng1, att, z, pt)
+    // Now Black on move at ply=3 can play Nf6? Wait: after Nf3 Nf6 Ng1, playing Ng8 returns to pos after Nf3?
+    // After Nf3 (pos1), Nf6 (pos2), Ng1 (pos3): from pos3, Nf3 reaches pos2? No, Ng8 reaches pos1? No, pos3 has Nf6 on f6 and Ng1 on g1, so Ng8 makes it startpos (d=3 -> pos0)!
+    assert ct.has_upcoming_repetition(b, 4)
+    let _ = ng8
+}

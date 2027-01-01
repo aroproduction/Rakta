@@ -99,7 +99,7 @@ pub fn Move.is_castle(m: Move) -> bool {
 
 @inline
 pub fn Move.is_tactical(m: Move) -> bool {
-    m.captured() != NO_PIECE || m.promo() != NO_PIECE
+    m.is_capture() || m.is_promo()
 }
 
 pub fn Move.to_uci(m: Move) -> str {
