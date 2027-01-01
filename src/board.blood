@@ -18,6 +18,9 @@ pub struct Undo {
     pub ep: u64,
     pub fifty: u16,
     pub hash: u64,
+    pub pawn_hash: u64,
+    pub np_hash_w: u64,
+    pub np_hash_b: u64,
 }
 
 pub struct Board {
@@ -32,6 +35,8 @@ pub struct Board {
     pub hply: u64,
     pub ply: u64,
     pub hash: u64,
+    pub pawn_hash: u64,
+    pub nonpawn_hash: [u64; 2],
     pub mg: [i32; 2],
     pub eg: [i32; 2],
     pub phase: i32,
@@ -53,6 +58,8 @@ pub fn Board.new(z: rakta.zobrist.Zobrist, pt: rakta.pesto.PestoTables) -> Board
         hply: 0,
         ply: 0,
         hash: 0u64,
+        pawn_hash: 0u64,
+        nonpawn_hash: [0u64; 2],
         mg: [0i32; 2],
         eg: [0i32; 2],
         phase: 0i32,
@@ -77,7 +84,13 @@ fn Board.put_piece(
     b.occ[color] |= bit
     b.all_occ |= bit
     b.mailbox[sq] = cp.to_u8()
-    b.hash ^= z.piece_key(cp, sq)
+    let pkey = z.piece_key(cp, sq)
+    b.hash ^= pkey
+    if piece == rakta.types.PAWN {
+        b.pawn_hash ^= pkey
+    } else {
+        b.nonpawn_hash[color] ^= pkey
+    }
     b.mg[color] += pt.mg[cp * 64 + sq]
     b.eg[color] += pt.eg[cp * 64 + sq]
     b.phase += rakta.pesto.PHASE_WEIGHT[piece]
@@ -98,7 +111,13 @@ fn Board.remove_piece(
     b.occ[color] ^= bit
     b.all_occ ^= bit
     b.mailbox[sq] = 12u8
-    b.hash ^= z.piece_key(cp, sq)
+    let pkey = z.piece_key(cp, sq)
+    b.hash ^= pkey
+    if piece == rakta.types.PAWN {
+        b.pawn_hash ^= pkey
+    } else {
+        b.nonpawn_hash[color] ^= pkey
+    }
     b.mg[color] -= pt.mg[cp * 64 + sq]
     b.eg[color] -= pt.eg[cp * 64 + sq]
     b.phase -= rakta.pesto.PHASE_WEIGHT[piece]
@@ -121,7 +140,13 @@ fn Board.move_piece(
     b.all_occ ^= from_to
     b.mailbox[from] = 12u8
     b.mailbox[to] = cp.to_u8()
-    b.hash ^= z.piece_key(cp, from) ^ z.piece_key(cp, to)
+    let pkey = z.piece_key(cp, from) ^ z.piece_key(cp, to)
+    b.hash ^= pkey
+    if piece == rakta.types.PAWN {
+        b.pawn_hash ^= pkey
+    } else {
+        b.nonpawn_hash[color] ^= pkey
+    }
     b.mg[color] += pt.mg[cp * 64 + to] - pt.mg[cp * 64 + from]
     b.eg[color] += pt.eg[cp * 64 + to] - pt.eg[cp * 64 + from]
 }
@@ -144,6 +169,9 @@ pub fn Board.set_fen(
     b.hply = 0
     b.ply = 0
     b.hash = 0u64
+    b.pawn_hash = 0u64
+    b.nonpawn_hash[0] = 0u64
+    b.nonpawn_hash[1] = 0u64
     b.mg[0] = 0i32
     b.mg[1] = 0i32
     b.eg[0] = 0i32
@@ -275,6 +303,9 @@ pub fn Board.make_move(
         ep: b.ep,
         fifty: b.fifty,
         hash: b.hash,
+        pawn_hash: b.pawn_hash,
+        np_hash_w: b.nonpawn_hash[0],
+        np_hash_b: b.nonpawn_hash[1],
     })
 
     let us = b.side
@@ -389,6 +420,9 @@ pub fn Board.unmake_move(mut b: Board, z: rakta.zobrist.Zobrist, pt: rakta.pesto
     b.ep = u.ep
     b.fifty = u.fifty
     b.hash = u.hash
+    b.pawn_hash = u.pawn_hash
+    b.nonpawn_hash[0] = u.np_hash_w
+    b.nonpawn_hash[1] = u.np_hash_b
 }
 
 pub fn Board.make_null_move(mut b: Board, z: rakta.zobrist.Zobrist) {
@@ -398,6 +432,9 @@ pub fn Board.make_null_move(mut b: Board, z: rakta.zobrist.Zobrist) {
         ep: b.ep,
         fifty: b.fifty,
         hash: b.hash,
+        pawn_hash: b.pawn_hash,
+        np_hash_w: b.nonpawn_hash[0],
+        np_hash_b: b.nonpawn_hash[1],
     })
     if b.ep < 64 {
         b.hash ^= z.ep_file[b.ep & 7]

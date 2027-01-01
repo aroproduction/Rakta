@@ -63,6 +63,10 @@ pub struct Attacks {
     pub adj_file_masks: [u64; 8],
     pub passed_white: [u64; 64],
     pub passed_black: [u64; 64],
+    pub outpost_white: [u64; 64],
+    pub outpost_black: [u64; 64],
+    pub backward_white: [u64; 64],
+    pub backward_black: [u64; 64],
     pub rook_masks: [u64; 64],
     pub rook_shifts: [u64; 64],
     pub rook_offsets: [u64; 64],
@@ -151,6 +155,10 @@ pub fn Attacks.new() -> Attacks {
     let adj_file_masks = [0u64; 8]
     let passed_white = [0u64; 64]
     let passed_black = [0u64; 64]
+    let outpost_white = [0u64; 64]
+    let outpost_black = [0u64; 64]
+    let backward_white = [0u64; 64]
+    let backward_black = [0u64; 64]
 
     for f in 0..8 {
         file_masks[f] = FILE_A << f
@@ -211,16 +219,25 @@ pub fn Attacks.new() -> Attacks {
         if (b & NOT_H_FILE) != 0 && sq >= 7 { pb |= 1u64 << (sq - 7) }
         pawn_black[sq] = pb
 
-        // Passed pawn masks
+        // Passed pawn, outpost, and backward pawn masks
         let r = sq >> 3
         let f = sq & 7
         let span_files = file_masks[f] | adj_file_masks[f]
         let above: u64 = 0
         for rr in (r + 1)..8 { above |= 0xffu64 << (rr * 8) }
         passed_white[sq] = span_files & above
+        outpost_white[sq] = adj_file_masks[f] & above
+        let below_eq: u64 = 0
+        for rr in 0..(r + 1) { below_eq |= 0xffu64 << (rr * 8) }
+        backward_white[sq] = adj_file_masks[f] & below_eq
+
         let below: u64 = 0
         for rr in 0..r { below |= 0xffu64 << (rr * 8) }
         passed_black[sq] = span_files & below
+        outpost_black[sq] = adj_file_masks[f] & below
+        let above_eq: u64 = 0
+        for rr in r..8 { above_eq |= 0xffu64 << (rr * 8) }
+        backward_black[sq] = adj_file_masks[f] & above_eq
     }
 
     // Rook magics
@@ -290,6 +307,10 @@ pub fn Attacks.new() -> Attacks {
         adj_file_masks: adj_file_masks,
         passed_white: passed_white,
         passed_black: passed_black,
+        outpost_white: outpost_white,
+        outpost_black: outpost_black,
+        backward_white: backward_white,
+        backward_black: backward_black,
         rook_masks: rook_masks,
         rook_shifts: rook_shifts,
         rook_offsets: rook_offsets,

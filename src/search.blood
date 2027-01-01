@@ -14,6 +14,10 @@ const SEE_VAL: [i32; 7] = [100i32, 320i32, 330i32, 500i32, 900i32, 20000i32, 0i3
 const MAX_HISTORY: i32 = 16384i32
 const CONT_PLANES: u64 = 768
 const LMR_SCALE: i32 = 1024i32
+const CORR_SIZE: u64 = 16384
+const CORR_MASK: u64 = 16383
+const CORR_GRAIN: i32 = 256i32
+const CORR_LIMIT: i32 = 16384i32
 
 const STAGE_TT: u8 = 0u8
 const STAGE_GEN_CAPS: u8 = 1u8
@@ -64,6 +68,9 @@ pub struct Search {
     pub history: [i32; 8192],
     pub cap_hist: [i32; 4608],
     pub cont_hist: Vec<i16>,
+    pub corr_pawn: Vec<i32>,
+    pub corr_np_w: Vec<i32>,
+    pub corr_np_b: Vec<i32>,
     pub ply_cp: [u64; 128],
     pub ply_to: [u64; 128],
     pub eval_stack: [i32; 128],
@@ -108,6 +115,9 @@ pub fn Search.new(hash_mb: u64) -> Search {
         history: [0i32; 8192],
         cap_hist: [0i32; 4608],
         cont_hist: Vec.filled(CONT_PLANES * CONT_PLANES, 0i16),
+        corr_pawn: Vec.filled(CORR_SIZE * 2, 0i32),
+        corr_np_w: Vec.filled(CORR_SIZE * 2, 0i32),
+        corr_np_b: Vec.filled(CORR_SIZE * 2, 0i32),
         ply_cp: [12u64; 128],
         ply_to: [0u64; 128],
         eval_stack: [0i32; 128],
@@ -135,6 +145,44 @@ pub fn Search.clear_state(mut s: Search) {
     for i in 0..8192 { s.history[i] = 0i32 }
     for i in 0..4608 { s.cap_hist[i] = 0i32 }
     for i in 0..s.cont_hist.len() { s.cont_hist[i] = 0i16 }
+    for i in 0..s.corr_pawn.len() { s.corr_pawn[i] = 0i32 }
+    for i in 0..s.corr_np_w.len() { s.corr_np_w[i] = 0i32 }
+    for i in 0..s.corr_np_b.len() { s.corr_np_b[i] = 0i32 }
+}
+
+@inline
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline
+fn Search.correct_eval(s: Search, b: rakta.board.Board, raw_eval: i32) -> i32 {
+    let side = b.side
+    let p_idx = side * CORR_SIZE + (b.pawn_hash & CORR_MASK)
+    let nw_idx = side * CORR_SIZE + (b.nonpawn_hash[0] & CORR_MASK)
+    let nb_idx = side * CORR_SIZE + (b.nonpawn_hash[1] & CORR_MASK)
+    let corr = (s.corr_pawn[p_idx] + s.corr_np_w[nw_idx] + s.corr_np_b[nb_idx]) / (CORR_GRAIN * 2i32)
+    let adj = clamp_i32(raw_eval + corr, -rakta.types.MATE_THRESHOLD + 1i32, rakta.types.MATE_THRESHOLD - 1i32)
+    adj
+}
+
+@inline
+fn update_corr_slot(cur: i32, scaled_diff: i32, weight: i32) -> i32 {
+    let next = (cur * (256i32 - weight) + scaled_diff * weight) / 256i32
+    clamp_i32(next, -CORR_LIMIT, CORR_LIMIT)
+}
+
+fn Search.update_corr_hist(mut s: Search, b: rakta.board.Board, depth: i32, best_score: i32, raw_eval: i32) {
+    let diff = clamp_i32(best_score - raw_eval, -256i32, 256i32) * CORR_GRAIN
+    let w_raw = (depth + 1i32) * (depth + 1i32) / 4i32
+    let weight = clamp_i32(w_raw, 1i32, 64i32)
+    let side = b.side
+    let p_idx = side * CORR_SIZE + (b.pawn_hash & CORR_MASK)
+    let nw_idx = side * CORR_SIZE + (b.nonpawn_hash[0] & CORR_MASK)
+    let nb_idx = side * CORR_SIZE + (b.nonpawn_hash[1] & CORR_MASK)
+    s.corr_pawn[p_idx] = update_corr_slot(s.corr_pawn[p_idx], diff, weight)
+    s.corr_np_w[nw_idx] = update_corr_slot(s.corr_np_w[nw_idx], diff, weight)
+    s.corr_np_b[nb_idx] = update_corr_slot(s.corr_np_b[nb_idx], diff, weight)
 }
 
 @inline
@@ -416,13 +464,14 @@ fn quiesce(
     }
 
     let in_check = b.in_check(s.att, b.side)
-    let static_eval = if in_check {
+    let raw_eval = if in_check {
         -rakta.types.INF_SCORE
     } else if tt_hit && tte.eval != rakta.tt.EVAL_NONE {
         tte.eval.to_i32()
     } else {
         rakta.eval.evaluate(b, s.att)
     }
+    let static_eval = if in_check { -rakta.types.INF_SCORE } else { s.correct_eval(b, raw_eval) }
 
     let best_score = static_eval
     if !in_check {
@@ -475,7 +524,7 @@ fn quiesce(
     } else {
         rakta.tt.BOUND_UPPER
     }
-    let stored_eval = if in_check { rakta.tt.EVAL_NONE } else { static_eval.to_i16() }
+    let stored_eval = if in_check { rakta.tt.EVAL_NONE } else { raw_eval.to_i16() }
     let tt_pv = is_pv || (tt_hit && rakta.tt.entry_tt_pv(tte.meta))
     s.tt.store(b.hash, best_move, best_score, stored_eval, 0i32, bound, tt_pv, ply)
     best_score
@@ -556,13 +605,14 @@ fn negamax(
         if tt_bound == rakta.tt.BOUND_UPPER && tt_score <= alpha { return tt_score }
     }
 
-    let static_eval = if in_check {
+    let raw_eval = if in_check {
         -rakta.types.INF_SCORE
     } else if tt_hit && tte.eval != rakta.tt.EVAL_NONE {
         tte.eval.to_i32()
     } else {
         rakta.eval.evaluate(b, s.att)
     }
+    let static_eval = if in_check { -rakta.types.INF_SCORE } else { s.correct_eval(b, raw_eval) }
 
     s.eval_stack[ply] = static_eval
     let improving = !in_check
@@ -629,7 +679,7 @@ fn negamax(
                 b.unmake_move(s.z, s.pt)
                 if s.stop { return 0i32 }
                 if pc_sc >= pc_beta {
-                    let stored_eval = static_eval.to_i16()
+                    let stored_eval = raw_eval.to_i16()
                     s.tt.store(b.hash, pm, pc_sc, stored_eval, depth - 3i32, rakta.tt.BOUND_LOWER, tt_pv, ply)
                     return pc_sc
                 }
@@ -841,8 +891,19 @@ fn negamax(
         } else {
             rakta.tt.BOUND_UPPER
         }
-        let stored_eval = if in_check { rakta.tt.EVAL_NONE } else { static_eval.to_i16() }
+        let stored_eval = if in_check { rakta.tt.EVAL_NONE } else { raw_eval.to_i16() }
         s.tt.store(b.hash, best_move, best_score, stored_eval, depth, bound, tt_pv, ply)
+        if !in_check
+            && (best_move.is_none() || !best_move.is_tactical())
+            && best_score < rakta.types.MATE_THRESHOLD
+            && best_score > -rakta.types.MATE_THRESHOLD {
+            let can_update = bound == rakta.tt.BOUND_EXACT
+                || (bound == rakta.tt.BOUND_LOWER && best_score > static_eval)
+                || (bound == rakta.tt.BOUND_UPPER && best_score < static_eval)
+            if can_update {
+                s.update_corr_hist(b, depth, best_score, raw_eval)
+            }
+        }
     }
     best_score
 }

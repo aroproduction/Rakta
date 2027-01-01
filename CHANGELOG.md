@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3] - 2027-01-01
+
+Phase 2 classical evaluation, hashing, and Texel-tuning upgrade (`~2880–2940` Elo estimate at `10+0.1`, tying **Spike 1.4** at `50.0%` and scoring `60.0%` vs `v0.2` / `62.5%` vs **Fridolin 4.00** / `37.5%` vs **Cheers 1.0.0**).
+
+### Added & Changed
+- **Incremental Pawn & Non-Pawn Hashing:** Added `pawn_hash: u64` and `nonpawn_hash: [u64; 2]` in `Board` and `Undo`, maintained incrementally across `make_move` / `unmake_move`
+- **3-Source Correction History:** Added `16,384`-entry `corr_pawn`, `corr_np_w`, and `corr_np_b` residual correction tables in `search.blood`, applying clamped correction on top of raw `static_eval` without polluting TT cached raw evals
+- **Upgraded Classical Evaluation:** Added outpost and backward-pawn bitboard masks (`attacks.blood`) plus protected/phalanx/backward pawns, passed pawn king-distance & free stop-square bonuses, knight/bishop outposts, bad bishop penalty, pawn/minor/rook threats, quadratic king safety danger zone, opposite-colored bishop EG scaling, and 50-move dampening
+- **Texel Tuning:** Tuned PeSTO material/PST tables and classical weights using AdaGrad (`K=400.0`, 300 epochs) across `35,718` unique quiet self-play positions (reducing validation MSE from `0.046446` to `0.042895`)
+
 ## [0.2] - 2027-01-01
 
 Phase 1 search & UCI upgrade (`+58.5 Elo` over `v0.1` in 60-game head-to-head testing).
