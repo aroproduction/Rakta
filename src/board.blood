@@ -1,0 +1,494 @@
+namespace rakta.board
+
+const CASTLE_MASK: [u8; 64] = [
+    13u8, 15u8, 15u8, 15u8, 12u8, 15u8, 15u8, 14u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+     7u8, 15u8, 15u8, 15u8,  3u8, 15u8, 15u8, 11u8,
+]
+
+@derive(Copy, Eq)
+pub struct Undo {
+    pub mv: rakta.types.Move,
+    pub castle: u8,
+    pub ep: u64,
+    pub fifty: u16,
+    pub hash: u64,
+}
+
+pub struct Board {
+    pub pieces: [u64; 12],
+    pub occ: [u64; 2],
+    pub all_occ: u64,
+    pub mailbox: [u8; 64],
+    pub side: u64,
+    pub castle: u8,
+    pub ep: u64,
+    pub fifty: u16,
+    pub hply: u64,
+    pub ply: u64,
+    pub hash: u64,
+    pub mg: [i32; 2],
+    pub eg: [i32; 2],
+    pub phase: i32,
+    pub history: Vec<Undo>,
+}
+
+pub const START_FEN: str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+pub fn Board.new(z: rakta.zobrist.Zobrist, pt: rakta.pesto.PestoTables) -> Board {
+    let b = Board {
+        pieces: [0u64; 12],
+        occ: [0u64; 2],
+        all_occ: 0u64,
+        mailbox: [12u8; 64],
+        side: rakta.types.WHITE,
+        castle: 0u8,
+        ep: rakta.types.NO_SQ,
+        fifty: 0u16,
+        hply: 0,
+        ply: 0,
+        hash: 0u64,
+        mg: [0i32; 2],
+        eg: [0i32; 2],
+        phase: 0i32,
+        history: Vec.with_capacity(1024),
+    }
+    b.set_fen(START_FEN, z, pt)
+    b
+}
+
+@inline
+fn Board.put_piece(
+    mut b: Board,
+    color: u64,
+    piece: u64,
+    sq: u64,
+    z: rakta.zobrist.Zobrist,
+    pt: rakta.pesto.PestoTables,
+) requires color < 2 && piece < 6 && sq < 64 {
+    let cp = color * 6 + piece
+    let bit = 1u64 << sq
+    b.pieces[cp] |= bit
+    b.occ[color] |= bit
+    b.all_occ |= bit
+    b.mailbox[sq] = cp.to_u8()
+    b.hash ^= z.piece_key(cp, sq)
+    b.mg[color] += pt.mg[cp * 64 + sq]
+    b.eg[color] += pt.eg[cp * 64 + sq]
+    b.phase += rakta.pesto.PHASE_WEIGHT[piece]
+}
+
+@inline
+fn Board.remove_piece(
+    mut b: Board,
+    color: u64,
+    piece: u64,
+    sq: u64,
+    z: rakta.zobrist.Zobrist,
+    pt: rakta.pesto.PestoTables,
+) requires color < 2 && piece < 6 && sq < 64 {
+    let cp = color * 6 + piece
+    let bit = 1u64 << sq
+    b.pieces[cp] ^= bit
+    b.occ[color] ^= bit
+    b.all_occ ^= bit
+    b.mailbox[sq] = 12u8
+    b.hash ^= z.piece_key(cp, sq)
+    b.mg[color] -= pt.mg[cp * 64 + sq]
+    b.eg[color] -= pt.eg[cp * 64 + sq]
+    b.phase -= rakta.pesto.PHASE_WEIGHT[piece]
+}
+
+@inline
+fn Board.move_piece(
+    mut b: Board,
+    color: u64,
+    piece: u64,
+    from: u64,
+    to: u64,
+    z: rakta.zobrist.Zobrist,
+    pt: rakta.pesto.PestoTables,
+) requires color < 2 && piece < 6 && from < 64 && to < 64 {
+    let cp = color * 6 + piece
+    let from_to = (1u64 << from) | (1u64 << to)
+    b.pieces[cp] ^= from_to
+    b.occ[color] ^= from_to
+    b.all_occ ^= from_to
+    b.mailbox[from] = 12u8
+    b.mailbox[to] = cp.to_u8()
+    b.hash ^= z.piece_key(cp, from) ^ z.piece_key(cp, to)
+    b.mg[color] += pt.mg[cp * 64 + to] - pt.mg[cp * 64 + from]
+    b.eg[color] += pt.eg[cp * 64 + to] - pt.eg[cp * 64 + from]
+}
+
+pub fn Board.set_fen(
+    mut b: Board,
+    fen: str,
+    z: rakta.zobrist.Zobrist,
+    pt: rakta.pesto.PestoTables,
+) {
+    for i in 0..12 { b.pieces[i] = 0u64 }
+    b.occ[0] = 0u64
+    b.occ[1] = 0u64
+    b.all_occ = 0u64
+    for i in 0..64 { b.mailbox[i] = 12u8 }
+    b.side = rakta.types.WHITE
+    b.castle = 0u8
+    b.ep = rakta.types.NO_SQ
+    b.fifty = 0u16
+    b.hply = 0
+    b.ply = 0
+    b.hash = 0u64
+    b.mg[0] = 0i32
+    b.mg[1] = 0i32
+    b.eg[0] = 0i32
+    b.eg[1] = 0i32
+    b.phase = 0i32
+    b.history.clear()
+
+    let parts = fen.trim().split(" ")
+    if parts.len() == 0 { return }
+
+    // 1. Pieces
+    let rank: u64 = 7
+    let file: u64 = 0
+    let board_str = parts[0]
+    for i in 0..board_str.len() {
+        let ch = board_str.byte(i)
+        if ch == '/' {
+            if rank > 0 { rank -= 1 }
+            file = 0
+        } else if ch >= '1' && ch <= '8' {
+            file += (ch - '0').to_u64()
+        } else {
+            let sq = rank * 8 + file
+            if sq < 64 {
+                let color = if ch >= 'A' && ch <= 'Z' { rakta.types.WHITE } else { rakta.types.BLACK }
+                let low: u8 = if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else { ch }
+                let piece: u64 = match low {
+                    'p' => rakta.types.PAWN,
+                    'n' => rakta.types.KNIGHT,
+                    'b' => rakta.types.BISHOP,
+                    'r' => rakta.types.ROOK,
+                    'q' => rakta.types.QUEEN,
+                    'k' => rakta.types.KING,
+                    _ => rakta.types.NO_PIECE,
+                }
+                if piece < 6 {
+                    b.put_piece(color, piece, sq, z, pt)
+                }
+            }
+            file += 1
+        }
+    }
+
+    // 2. Side to move
+    if parts.len() > 1 && parts[1] == "b" {
+        b.side = rakta.types.BLACK
+        b.hash ^= z.side
+    }
+
+    // 3. Castling
+    if parts.len() > 2 && parts[2] != "-" {
+        let cstr = parts[2]
+        for i in 0..cstr.len() {
+            let ch = cstr.byte(i)
+            match ch {
+                'K' => { b.castle |= rakta.types.CASTLE_WK },
+                'Q' => { b.castle |= rakta.types.CASTLE_WQ },
+                'k' => { b.castle |= rakta.types.CASTLE_BK },
+                'q' => { b.castle |= rakta.types.CASTLE_BQ },
+                _ => {},
+            }
+        }
+    }
+    b.hash ^= z.castle[b.castle.to_u64()]
+
+    // 4. En passant
+    if parts.len() > 3 && parts[3] != "-" {
+        if rakta.types.parse_sq(parts[3]) is .Some(sq) {
+            b.ep = sq
+            b.hash ^= z.ep_file[sq & 7]
+        }
+    }
+
+    // 5. Halfmove clock
+    if parts.len() > 4 {
+        let hm = std.num.parse_u64(parts[4]) catch {
+            std.Malformed { .. } => 0,
+            std.Overflow { .. } => 0,
+        }
+        b.fifty = hm.to_u16()
+    }
+}
+
+@inline
+pub fn Board.king_sq(b: Board, color: u64) -> u64 requires color < 2 {
+    let bb = b.pieces[color * 6 + rakta.types.KING]
+    if bb == 0 { return 0 }
+    std.u64.trailing_zeros(bb)
+}
+
+@inline
+pub fn Board.is_square_attacked(b: Board, att: rakta.attacks.Attacks, sq: u64, by: u64) -> bool requires sq < 64 && by < 2 {
+    let base = by * 6
+    // Pawn attacks: square sq is attacked by `by` pawns iff opposite pawn attacks from sq hit `by` pawns
+    let opp = by ^ 1
+    if (att.pawn(opp, sq) & b.pieces[base + rakta.types.PAWN]) != 0 { return true }
+    if (att.knight[sq] & b.pieces[base + rakta.types.KNIGHT]) != 0 { return true }
+    if (att.king[sq] & b.pieces[base + rakta.types.KING]) != 0 { return true }
+    let diag = b.pieces[base + rakta.types.BISHOP] | b.pieces[base + rakta.types.QUEEN]
+    if (att.bishop(sq, b.all_occ) & diag) != 0 { return true }
+    let orth = b.pieces[base + rakta.types.ROOK] | b.pieces[base + rakta.types.QUEEN]
+    if (att.rook(sq, b.all_occ) & orth) != 0 { return true }
+    false
+}
+
+@inline
+pub fn Board.in_check(b: Board, att: rakta.attacks.Attacks, color: u64) -> bool requires color < 2 {
+    b.is_square_attacked(att, b.king_sq(color), color ^ 1)
+}
+
+pub fn Board.make_move(
+    mut b: Board,
+    mv: rakta.types.Move,
+    att: rakta.attacks.Attacks,
+    z: rakta.zobrist.Zobrist,
+    pt: rakta.pesto.PestoTables,
+) -> bool {
+    let from = mv.from_sq()
+    let to = mv.to_sq()
+    let piece = mv.piece()
+    let cap = mv.captured()
+    let promo = mv.promo()
+    let flags = mv.flags()
+    if from >= 64 || to >= 64 || piece >= 6 { return false }
+
+    b.history.push(Undo {
+        mv: mv,
+        castle: b.castle,
+        ep: b.ep,
+        fifty: b.fifty,
+        hash: b.hash,
+    })
+
+    let us = b.side
+    let them = us ^ 1
+
+    if b.ep < 64 {
+        b.hash ^= z.ep_file[b.ep & 7]
+        b.ep = rakta.types.NO_SQ
+    }
+    b.hash ^= z.castle[b.castle.to_u64()]
+
+    b.fifty += 1u16
+    if piece == rakta.types.PAWN || cap != rakta.types.NO_PIECE {
+        b.fifty = 0u16
+    }
+
+    // Handle capture (except EP)
+    if cap != rakta.types.NO_PIECE && flags != rakta.types.FLAG_EP {
+        b.remove_piece(them, cap, to, z, pt)
+    }
+
+    // Move our piece
+    b.move_piece(us, piece, from, to, z, pt)
+
+    // Special moves
+    if flags == rakta.types.FLAG_EP {
+        let cap_sq = if us == rakta.types.WHITE { to - 8 } else { to + 8 }
+        b.remove_piece(them, rakta.types.PAWN, cap_sq, z, pt)
+    } else if flags == rakta.types.FLAG_DOUBLE_PUSH {
+        let ep_sq = if us == rakta.types.WHITE { to - 8 } else { to + 8 }
+        // Set EP square unconditionally (or hash only if enemy pawn can capture; unconditional matches FEN)
+        b.ep = ep_sq
+        b.hash ^= z.ep_file[ep_sq & 7]
+    } else if flags == rakta.types.FLAG_KING_CASTLE {
+        if us == rakta.types.WHITE {
+            b.move_piece(rakta.types.WHITE, rakta.types.ROOK, 7, 5, z, pt)
+        } else {
+            b.move_piece(rakta.types.BLACK, rakta.types.ROOK, 63, 61, z, pt)
+        }
+    } else if flags == rakta.types.FLAG_QUEEN_CASTLE {
+        if us == rakta.types.WHITE {
+            b.move_piece(rakta.types.WHITE, rakta.types.ROOK, 0, 3, z, pt)
+        } else {
+            b.move_piece(rakta.types.BLACK, rakta.types.ROOK, 56, 59, z, pt)
+        }
+    }
+
+    if promo < 6 {
+        b.remove_piece(us, rakta.types.PAWN, to, z, pt)
+        b.put_piece(us, promo, to, z, pt)
+    }
+
+    b.castle &= CASTLE_MASK[from] & CASTLE_MASK[to]
+    b.hash ^= z.castle[b.castle.to_u64()]
+    b.side = them
+    b.hash ^= z.side
+    b.hply += 1
+    b.ply += 1
+
+    if b.in_check(att, us) {
+        b.unmake_move(z, pt)
+        return false
+    }
+    true
+}
+
+pub fn Board.unmake_move(mut b: Board, z: rakta.zobrist.Zobrist, pt: rakta.pesto.PestoTables) {
+    let u = b.history.pop() catch { NotFound => return }
+    let mv = u.mv
+    let from = mv.from_sq()
+    let to = mv.to_sq()
+    let piece = mv.piece()
+    let cap = mv.captured()
+    let promo = mv.promo()
+    let flags = mv.flags()
+
+    b.side ^= 1
+    let us = b.side
+    let them = us ^ 1
+    b.hply -= 1
+    b.ply -= 1
+
+    if promo < 6 {
+        b.remove_piece(us, promo, to, z, pt)
+        b.put_piece(us, rakta.types.PAWN, to, z, pt)
+    }
+
+    if flags == rakta.types.FLAG_KING_CASTLE {
+        if us == rakta.types.WHITE {
+            b.move_piece(rakta.types.WHITE, rakta.types.ROOK, 5, 7, z, pt)
+        } else {
+            b.move_piece(rakta.types.BLACK, rakta.types.ROOK, 61, 63, z, pt)
+        }
+    } else if flags == rakta.types.FLAG_QUEEN_CASTLE {
+        if us == rakta.types.WHITE {
+            b.move_piece(rakta.types.WHITE, rakta.types.ROOK, 3, 0, z, pt)
+        } else {
+            b.move_piece(rakta.types.BLACK, rakta.types.ROOK, 59, 56, z, pt)
+        }
+    }
+
+    b.move_piece(us, piece, to, from, z, pt)
+
+    if flags == rakta.types.FLAG_EP {
+        let cap_sq = if us == rakta.types.WHITE { to - 8 } else { to + 8 }
+        b.put_piece(them, rakta.types.PAWN, cap_sq, z, pt)
+    } else if cap < 6 {
+        b.put_piece(them, cap, to, z, pt)
+    }
+
+    b.castle = u.castle
+    b.ep = u.ep
+    b.fifty = u.fifty
+    b.hash = u.hash
+}
+
+pub fn Board.make_null_move(mut b: Board, z: rakta.zobrist.Zobrist) {
+    b.history.push(Undo {
+        mv: rakta.types.MOVE_NONE,
+        castle: b.castle,
+        ep: b.ep,
+        fifty: b.fifty,
+        hash: b.hash,
+    })
+    if b.ep < 64 {
+        b.hash ^= z.ep_file[b.ep & 7]
+        b.ep = rakta.types.NO_SQ
+    }
+    b.side ^= 1
+    b.hash ^= z.side
+    b.fifty += 1u16
+    b.hply += 1
+    b.ply += 1
+}
+
+pub fn Board.unmake_null_move(mut b: Board) {
+    let u = b.history.pop() catch { NotFound => return }
+    b.side ^= 1
+    b.castle = u.castle
+    b.ep = u.ep
+    b.fifty = u.fifty
+    b.hash = u.hash
+    b.hply -= 1
+    b.ply -= 1
+}
+
+pub fn Board.has_non_pawn_material(b: Board, color: u64) -> bool requires color < 2 {
+    let base = color * 6
+    (b.pieces[base + rakta.types.KNIGHT]
+        | b.pieces[base + rakta.types.BISHOP]
+        | b.pieces[base + rakta.types.ROOK]
+        | b.pieces[base + rakta.types.QUEEN]) != 0
+}
+
+pub fn Board.is_repetition(b: Board) -> bool {
+    let n = b.history.len()
+    if n < 4 || b.fifty < 4u16 { return false }
+    let limit = b.fifty.to_u64()
+    let stop = if n > limit { n - limit } else { 0 }
+    let i = n.to_i64() - 2
+    let stop_i = stop.to_i64()
+    while i >= stop_i {
+        if b.history[i.to_u64()].hash == b.hash {
+            return true
+        }
+        i -= 2
+    }
+    false
+}
+
+pub fn Board.is_insufficient_material(b: Board) -> bool {
+    if (b.pieces[rakta.types.PAWN]
+        | b.pieces[6 + rakta.types.PAWN]
+        | b.pieces[rakta.types.ROOK]
+        | b.pieces[6 + rakta.types.ROOK]
+        | b.pieces[rakta.types.QUEEN]
+        | b.pieces[6 + rakta.types.QUEEN]) != 0 {
+        return false
+    }
+    let wn = std.u64.popcount(b.pieces[rakta.types.KNIGHT])
+    let wb = std.u64.popcount(b.pieces[rakta.types.BISHOP])
+    let bn = std.u64.popcount(b.pieces[6 + rakta.types.KNIGHT])
+    let bb = std.u64.popcount(b.pieces[6 + rakta.types.BISHOP])
+    let w_minors = wn + wb
+    let b_minors = bn + bb
+    if w_minors == 0 && b_minors == 0 { return true }
+    if (w_minors == 1 && b_minors == 0) || (b_minors == 1 && w_minors == 0) { return true }
+    if w_minors == 1 && b_minors == 1 && wb == 1 && bb == 1 {
+        let light_sqs: u64 = 0x55aa55aa55aa55aau64
+        let w_light = (b.pieces[rakta.types.BISHOP] & light_sqs) != 0
+        let b_light = (b.pieces[6 + rakta.types.BISHOP] & light_sqs) != 0
+        return w_light == b_light
+    }
+    false
+}
+
+test "board fen, make_move, unmake_move hash and incremental eval invariance" {
+    let att = rakta.attacks.Attacks.new()
+    let z = rakta.zobrist.Zobrist.new()
+    let pt = rakta.pesto.PestoTables.new()
+    let b = Board.new(z, pt)
+    assert b.mg[0] == b.mg[1]
+    assert b.eg[0] == b.eg[1]
+    assert b.phase == 24i32
+    let start_hash = b.hash
+
+    let e2e4 = rakta.types.Move.make(12, 28, rakta.types.PAWN, rakta.types.NO_PIECE, rakta.types.NO_PIECE, rakta.types.FLAG_DOUBLE_PUSH)
+    assert b.make_move(e2e4, att, z, pt)
+    assert b.ep == 20
+    assert b.side == rakta.types.BLACK
+    assert b.mg[0] > b.mg[1]
+    b.unmake_move(z, pt)
+    assert b.hash == start_hash
+    assert b.mg[0] == b.mg[1]
+    assert b.ep == rakta.types.NO_SQ
+    assert b.side == rakta.types.WHITE
+}

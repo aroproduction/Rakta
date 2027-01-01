@@ -1,0 +1,348 @@
+namespace rakta.attacks
+
+pub const FILE_A: u64 = 0x0101010101010101u64
+pub const FILE_B: u64 = 0x0202020202020202u64
+pub const FILE_G: u64 = 0x4040404040404040u64
+pub const FILE_H: u64 = 0x8080808080808080u64
+pub const NOT_A_FILE: u64 = 0xfefefefefefefefeu64
+pub const NOT_H_FILE: u64 = 0x7f7f7f7f7f7f7f7fu64
+pub const NOT_AB_FILE: u64 = 0xfcfcfcfcfcfcfcfcu64
+pub const NOT_GH_FILE: u64 = 0x3f3f3f3f3f3f3f3fu64
+
+pub const RANK_1: u64 = 0x00000000000000ffu64
+pub const RANK_2: u64 = 0x000000000000ff00u64
+pub const RANK_4: u64 = 0x00000000ff000000u64
+pub const RANK_5: u64 = 0x000000ff00000000u64
+pub const RANK_7: u64 = 0x00ff000000000000u64
+pub const RANK_8: u64 = 0xff00000000000000u64
+
+pub const ROOK_MAGICS: [u64; 64] = [
+    0x8a80104000800020u64, 0x0140002000100040u64, 0x02801880a0017001u64, 0x0100081001000420u64,
+    0x0200020010080420u64, 0x03001c0002010008u64, 0x8480008002000100u64, 0x2080088004402900u64,
+    0x0000800098204000u64, 0x2024401000200040u64, 0x0100802000801000u64, 0x0120800800801000u64,
+    0x0208808088000400u64, 0x0002802200800400u64, 0x2200800100020080u64, 0x0801000060821100u64,
+    0x0080044006422000u64, 0x0100808020004000u64, 0x12108a0010204200u64, 0x0140848010000802u64,
+    0x0481828014002800u64, 0x8094004002004100u64, 0x4010040010010802u64, 0x0000020008806104u64,
+    0x0100400080208000u64, 0x2040002120081000u64, 0x0021200680100081u64, 0x0020100080080080u64,
+    0x0002000a00200410u64, 0x0000020080800400u64, 0x0080088400100102u64, 0x0080004600042881u64,
+    0x4040008040800020u64, 0x0440003000200801u64, 0x0004200011004500u64, 0x0188020010100100u64,
+    0x0014800401802800u64, 0x2080040080800200u64, 0x0124080204001001u64, 0x0200046502000484u64,
+    0x0480400080088020u64, 0x1000422010034000u64, 0x0030200100110040u64, 0x0000100021010009u64,
+    0x2002080100110004u64, 0x0202008004008002u64, 0x0020020004010100u64, 0x2048440040820001u64,
+    0x0101002200408200u64, 0x0040802000401080u64, 0x4008142004410100u64, 0x02060820c0120200u64,
+    0x0001001004080100u64, 0x020c020080040080u64, 0x2935610830022400u64, 0x0044440041009200u64,
+    0x0280001040802101u64, 0x2100190040002085u64, 0x80c0084100102001u64, 0x4024081001000421u64,
+    0x00020030a0244872u64, 0x0012001008414402u64, 0x02006104900a0804u64, 0x0001004081002402u64,
+]
+
+pub const BISHOP_MAGICS: [u64; 64] = [
+    0x0040040844404084u64, 0x002004208a004208u64, 0x0010190041080202u64, 0x0108060845042010u64,
+    0x0581104180800210u64, 0x2112080446200010u64, 0x1080820820060210u64, 0x03c0808410220200u64,
+    0x0004050404440404u64, 0x0000021001420088u64, 0x24d0080801082102u64, 0x0001020a0a020400u64,
+    0x0000040308200402u64, 0x0004011002100800u64, 0x0401484104104005u64, 0x0801010402020200u64,
+    0x00400210c3880100u64, 0x0404022024108200u64, 0x0810018200204102u64, 0x0004002801a02003u64,
+    0x0085040820080400u64, 0x810102c808880400u64, 0x000e900410884800u64, 0x8002020480840102u64,
+    0x0220200865090201u64, 0x2010100a02021202u64, 0x0152048408022401u64, 0x0020080002081110u64,
+    0x4001001021004000u64, 0x800040400a011002u64, 0x00e4004081011002u64, 0x001c004001012080u64,
+    0x8004200962a00220u64, 0x8422100208500202u64, 0x2000402200300c08u64, 0x8646020080080080u64,
+    0x80020a0200100808u64, 0x2010004880111000u64, 0x623000a080011400u64, 0x42008c0340209202u64,
+    0x0209188240001000u64, 0x400408a884001800u64, 0x00110400a6080400u64, 0x1840060a44020800u64,
+    0x0090080104000041u64, 0x0201011000808101u64, 0x1a2208080504f080u64, 0x8012020600211212u64,
+    0x0500861011240000u64, 0x0180806108200800u64, 0x4000020e01040044u64, 0x300000261044000au64,
+    0x0802241102020002u64, 0x0020906061210001u64, 0x5a84841004010310u64, 0x0004010801011c04u64,
+    0x000a010109502200u64, 0x0000004a02012000u64, 0x500201010098b028u64, 0x8040002811040900u64,
+    0x0028000010020204u64, 0x06000020202d0240u64, 0x8918844842082200u64, 0x4010011029020020u64,
+]
+
+pub struct Attacks {
+    pub knight: [u64; 64],
+    pub king: [u64; 64],
+    pub pawn_white: [u64; 64],
+    pub pawn_black: [u64; 64],
+    pub file_masks: [u64; 8],
+    pub adj_file_masks: [u64; 8],
+    pub passed_white: [u64; 64],
+    pub passed_black: [u64; 64],
+    pub rook_masks: [u64; 64],
+    pub rook_shifts: [u64; 64],
+    pub rook_offsets: [u64; 64],
+    pub rook_table: Vec<u64>,
+    pub bishop_masks: [u64; 64],
+    pub bishop_shifts: [u64; 64],
+    pub bishop_offsets: [u64; 64],
+    pub bishop_table: Vec<u64>,
+}
+
+fn rook_mask_for(sq: u64) -> u64 {
+    let r = (sq >> 3).to_i64()
+    let f = (sq & 7).to_i64()
+    let m: u64 = 0
+    for rr in (r + 1)..7 { m |= 1u64 << (rr.to_u64() * 8 + f.to_u64()) }
+    let r2 = r - 1
+    while r2 >= 1 { m |= 1u64 << (r2.to_u64() * 8 + f.to_u64()); r2 -= 1 }
+    for ff in (f + 1)..7 { m |= 1u64 << (r.to_u64() * 8 + ff.to_u64()) }
+    let f2 = f - 1
+    while f2 >= 1 { m |= 1u64 << (r.to_u64() * 8 + f2.to_u64()); f2 -= 1 }
+    m
+}
+
+fn bishop_mask_for(sq: u64) -> u64 {
+    let r = (sq >> 3).to_i64()
+    let f = (sq & 7).to_i64()
+    let m: u64 = 0
+    let rr = r + 1; let ff = f + 1
+    while rr <= 6 && ff <= 6 { m |= 1u64 << (rr.to_u64() * 8 + ff.to_u64()); rr += 1; ff += 1 }
+    rr = r + 1; ff = f - 1
+    while rr <= 6 && ff >= 1 { m |= 1u64 << (rr.to_u64() * 8 + ff.to_u64()); rr += 1; ff -= 1 }
+    rr = r - 1; ff = f + 1
+    while rr >= 1 && ff <= 6 { m |= 1u64 << (rr.to_u64() * 8 + ff.to_u64()); rr -= 1; ff += 1 }
+    rr = r - 1; ff = f - 1
+    while rr >= 1 && ff >= 1 { m |= 1u64 << (rr.to_u64() * 8 + ff.to_u64()); rr -= 1; ff -= 1 }
+    m
+}
+
+pub fn rook_attacks_slow(sq: u64, occ: u64) -> u64 {
+    let r = (sq >> 3).to_i64()
+    let f = (sq & 7).to_i64()
+    let a: u64 = 0
+    let rr = r + 1
+    while rr <= 7 { let b = 1u64 << (rr.to_u64() * 8 + f.to_u64()); a |= b; if (occ & b) != 0 { break }; rr += 1 }
+    rr = r - 1
+    while rr >= 0 { let b = 1u64 << (rr.to_u64() * 8 + f.to_u64()); a |= b; if (occ & b) != 0 { break }; rr -= 1 }
+    let ff = f + 1
+    while ff <= 7 { let b = 1u64 << (r.to_u64() * 8 + ff.to_u64()); a |= b; if (occ & b) != 0 { break }; ff += 1 }
+    ff = f - 1
+    while ff >= 0 { let b = 1u64 << (r.to_u64() * 8 + ff.to_u64()); a |= b; if (occ & b) != 0 { break }; ff -= 1 }
+    a
+}
+
+pub fn bishop_attacks_slow(sq: u64, occ: u64) -> u64 {
+    let r = (sq >> 3).to_i64()
+    let f = (sq & 7).to_i64()
+    let a: u64 = 0
+    let rr = r + 1; let ff = f + 1
+    while rr <= 7 && ff <= 7 { let b = 1u64 << (rr.to_u64() * 8 + ff.to_u64()); a |= b; if (occ & b) != 0 { break }; rr += 1; ff += 1 }
+    rr = r + 1; ff = f - 1
+    while rr <= 7 && ff >= 0 { let b = 1u64 << (rr.to_u64() * 8 + ff.to_u64()); a |= b; if (occ & b) != 0 { break }; rr += 1; ff -= 1 }
+    rr = r - 1; ff = f + 1
+    while rr >= 0 && ff <= 7 { let b = 1u64 << (rr.to_u64() * 8 + ff.to_u64()); a |= b; if (occ & b) != 0 { break }; rr -= 1; ff += 1 }
+    rr = r - 1; ff = f - 1
+    while rr >= 0 && ff >= 0 { let b = 1u64 << (rr.to_u64() * 8 + ff.to_u64()); a |= b; if (occ & b) != 0 { break }; rr -= 1; ff -= 1 }
+    a
+}
+
+@overflow(wrap)
+@inline
+fn magic_idx(occ: u64, mask: u64, magic: u64, shift: u64) -> u64 {
+    ((occ & mask) * magic) >> shift
+}
+
+@overflow(wrap)
+fn next_subset(sub: u64, mask: u64) -> u64 {
+    (sub - mask) & mask
+}
+
+pub fn Attacks.new() -> Attacks {
+    let knight = [0u64; 64]
+    let king = [0u64; 64]
+    let pawn_white = [0u64; 64]
+    let pawn_black = [0u64; 64]
+    let file_masks = [0u64; 8]
+    let adj_file_masks = [0u64; 8]
+    let passed_white = [0u64; 64]
+    let passed_black = [0u64; 64]
+
+    for f in 0..8 {
+        file_masks[f] = FILE_A << f
+    }
+    for f in 0..8 {
+        let m: u64 = 0
+        if f > 0 { m |= file_masks[f - 1] }
+        if f < 7 { m |= file_masks[f + 1] }
+        adj_file_masks[f] = m
+    }
+
+    for sq in 0..64 {
+        let b = 1u64 << sq
+        // Knight
+        let k: u64 = 0
+        if (b & NOT_A_FILE) != 0 {
+            if sq + 15 < 64 { k |= 1u64 << (sq + 15) }
+            if sq >= 17 { k |= 1u64 << (sq - 17) }
+        }
+        if (b & NOT_AB_FILE) != 0 {
+            if sq + 6 < 64 { k |= 1u64 << (sq + 6) }
+            if sq >= 10 { k |= 1u64 << (sq - 10) }
+        }
+        if (b & NOT_H_FILE) != 0 {
+            if sq + 17 < 64 { k |= 1u64 << (sq + 17) }
+            if sq >= 15 { k |= 1u64 << (sq - 15) }
+        }
+        if (b & NOT_GH_FILE) != 0 {
+            if sq + 10 < 64 { k |= 1u64 << (sq + 10) }
+            if sq >= 6 { k |= 1u64 << (sq - 6) }
+        }
+        knight[sq] = k
+
+        // King
+        let kg: u64 = 0
+        if sq + 8 < 64 { kg |= 1u64 << (sq + 8) }
+        if sq >= 8 { kg |= 1u64 << (sq - 8) }
+        if (b & NOT_A_FILE) != 0 {
+            if sq >= 1 { kg |= 1u64 << (sq - 1) }
+            if sq + 7 < 64 { kg |= 1u64 << (sq + 7) }
+            if sq >= 9 { kg |= 1u64 << (sq - 9) }
+        }
+        if (b & NOT_H_FILE) != 0 {
+            if sq + 1 < 64 { kg |= 1u64 << (sq + 1) }
+            if sq + 9 < 64 { kg |= 1u64 << (sq + 9) }
+            if sq >= 7 { kg |= 1u64 << (sq - 7) }
+        }
+        king[sq] = kg
+
+        // Pawn attacks (squares attacked FROM sq)
+        let pw: u64 = 0
+        if (b & NOT_A_FILE) != 0 && sq + 7 < 64 { pw |= 1u64 << (sq + 7) }
+        if (b & NOT_H_FILE) != 0 && sq + 9 < 64 { pw |= 1u64 << (sq + 9) }
+        pawn_white[sq] = pw
+
+        let pb: u64 = 0
+        if (b & NOT_A_FILE) != 0 && sq >= 9 { pb |= 1u64 << (sq - 9) }
+        if (b & NOT_H_FILE) != 0 && sq >= 7 { pb |= 1u64 << (sq - 7) }
+        pawn_black[sq] = pb
+
+        // Passed pawn masks
+        let r = sq >> 3
+        let f = sq & 7
+        let span_files = file_masks[f] | adj_file_masks[f]
+        let above: u64 = 0
+        for rr in (r + 1)..8 { above |= 0xffu64 << (rr * 8) }
+        passed_white[sq] = span_files & above
+        let below: u64 = 0
+        for rr in 0..r { below |= 0xffu64 << (rr * 8) }
+        passed_black[sq] = span_files & below
+    }
+
+    // Rook magics
+    let rook_masks = [0u64; 64]
+    let rook_shifts = [0u64; 64]
+    let rook_offsets = [0u64; 64]
+    let total_rook: u64 = 0
+    for sq in 0..64 {
+        let m = rook_mask_for(sq)
+        let bits = std.u64.popcount(m)
+        rook_masks[sq] = m
+        rook_shifts[sq] = 64 - bits
+        rook_offsets[sq] = total_rook
+        total_rook += 1u64 << bits
+    }
+    let rook_table = Vec.filled(total_rook, 0u64)
+    for sq in 0..64 {
+        let m = rook_masks[sq]
+        let bits = std.u64.popcount(m)
+        let n = 1u64 << bits
+        let off = rook_offsets[sq]
+        let sh = rook_shifts[sq]
+        let mag = ROOK_MAGICS[sq]
+        let sub: u64 = 0
+        for _ in 0..n {
+            let idx = magic_idx(sub, m, mag, sh)
+            rook_table[off + idx] = rook_attacks_slow(sq, sub)
+            sub = next_subset(sub, m)
+        }
+    }
+
+    // Bishop magics
+    let bishop_masks = [0u64; 64]
+    let bishop_shifts = [0u64; 64]
+    let bishop_offsets = [0u64; 64]
+    let total_bishop: u64 = 0
+    for sq in 0..64 {
+        let m = bishop_mask_for(sq)
+        let bits = std.u64.popcount(m)
+        bishop_masks[sq] = m
+        bishop_shifts[sq] = 64 - bits
+        bishop_offsets[sq] = total_bishop
+        total_bishop += 1u64 << bits
+    }
+    let bishop_table = Vec.filled(total_bishop, 0u64)
+    for sq in 0..64 {
+        let m = bishop_masks[sq]
+        let bits = std.u64.popcount(m)
+        let n = 1u64 << bits
+        let off = bishop_offsets[sq]
+        let sh = bishop_shifts[sq]
+        let mag = BISHOP_MAGICS[sq]
+        let sub: u64 = 0
+        for _ in 0..n {
+            let idx = magic_idx(sub, m, mag, sh)
+            bishop_table[off + idx] = bishop_attacks_slow(sq, sub)
+            sub = next_subset(sub, m)
+        }
+    }
+
+    Attacks {
+        knight: knight,
+        king: king,
+        pawn_white: pawn_white,
+        pawn_black: pawn_black,
+        file_masks: file_masks,
+        adj_file_masks: adj_file_masks,
+        passed_white: passed_white,
+        passed_black: passed_black,
+        rook_masks: rook_masks,
+        rook_shifts: rook_shifts,
+        rook_offsets: rook_offsets,
+        rook_table: rook_table,
+        bishop_masks: bishop_masks,
+        bishop_shifts: bishop_shifts,
+        bishop_offsets: bishop_offsets,
+        bishop_table: bishop_table,
+    }
+}
+
+@inline
+pub fn Attacks.rook(a: Attacks, sq: u64, occ: u64) -> u64 requires sq < 64 {
+    let idx = magic_idx(occ, a.rook_masks[sq], ROOK_MAGICS[sq], a.rook_shifts[sq])
+    a.rook_table[a.rook_offsets[sq] + idx]
+}
+
+@inline
+pub fn Attacks.bishop(a: Attacks, sq: u64, occ: u64) -> u64 requires sq < 64 {
+    let idx = magic_idx(occ, a.bishop_masks[sq], BISHOP_MAGICS[sq], a.bishop_shifts[sq])
+    a.bishop_table[a.bishop_offsets[sq] + idx]
+}
+
+@inline
+pub fn Attacks.queen(a: Attacks, sq: u64, occ: u64) -> u64 requires sq < 64 {
+    a.rook(sq, occ) | a.bishop(sq, occ)
+}
+
+@inline
+pub fn Attacks.pawn(a: Attacks, color: u64, sq: u64) -> u64 requires sq < 64 {
+    if color == 0 { a.pawn_white[sq] } else { a.pawn_black[sq] }
+}
+
+test "magic bitboards match slow ray casting" {
+    let a = Attacks.new()
+    assert a.rook_table.len() == 102400
+    assert a.bishop_table.len() == 5248
+    let samples = [
+        0u64,
+        0xffffffffffffffffu64,
+        0x00ff00000000ff00u64,
+        0x123456789abcdef0u64,
+        0x0081422418182442u64,
+        0x55aa55aa55aa55aau64,
+    ]
+    for sq in 0..64 {
+        for occ in samples {
+            assert a.rook(sq, occ) == rook_attacks_slow(sq, occ)
+            assert a.bishop(sq, occ) == bishop_attacks_slow(sq, occ)
+        }
+    }
+    // Knight on a1 (0) -> b3 (17), c2 (10)
+    assert a.knight[0] == ((1u64 << 10) | (1u64 << 17))
+    // King on e1 (4) -> d1, f1, d2, e2, f2
+    assert std.u64.popcount(a.king[4]) == 5
+}

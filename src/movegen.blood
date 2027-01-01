@@ -1,0 +1,432 @@
+namespace rakta.movegen
+
+const SEE_VAL: [i32; 7] = [100i32, 320i32, 330i32, 500i32, 900i32, 20000i32, 0i32]
+
+@inline
+fn cap_piece_at(b: rakta.board.Board, sq: u64) -> u64 requires sq < 64 {
+    let mb = b.mailbox[sq].to_u64()
+    if mb >= 12 { rakta.types.NO_PIECE } else if mb >= 6 { mb - 6 } else { mb }
+}
+
+@inline
+fn push_promos(mut list: rakta.types.MoveList, from: u64, to: u64, cap: u64, only_queen: bool) {
+    list.push(rakta.types.Move.make(from, to, rakta.types.PAWN, cap, rakta.types.QUEEN, rakta.types.FLAG_NONE))
+    if !only_queen {
+        list.push(rakta.types.Move.make(from, to, rakta.types.PAWN, cap, rakta.types.ROOK, rakta.types.FLAG_NONE))
+        list.push(rakta.types.Move.make(from, to, rakta.types.PAWN, cap, rakta.types.BISHOP, rakta.types.FLAG_NONE))
+        list.push(rakta.types.Move.make(from, to, rakta.types.PAWN, cap, rakta.types.KNIGHT, rakta.types.FLAG_NONE))
+    }
+}
+
+fn gen_pawns(b: rakta.board.Board, att: rakta.attacks.Attacks, mut list: rakta.types.MoveList, caps_only: bool) {
+    let us = b.side
+    let them = us ^ 1
+    let pawns = b.pieces[us * 6 + rakta.types.PAWN]
+    let empty = ~b.all_occ
+    let enemy = b.occ[them]
+
+    if us == rakta.types.WHITE {
+        // Single pushes
+        let pushes = (pawns << 8) & empty
+        let promo_pushes = pushes & rakta.attacks.RANK_8
+        let quiet_pushes = pushes & (~rakta.attacks.RANK_8)
+
+        let pbb = promo_pushes
+        while pbb != 0 {
+            let to = std.u64.trailing_zeros(pbb)
+            pbb = std.u64.clear_lowest(pbb)
+            push_promos(mut list, to - 8, to, rakta.types.NO_PIECE, caps_only)
+        }
+
+        if !caps_only {
+            let qbb = quiet_pushes
+            while qbb != 0 {
+                let to = std.u64.trailing_zeros(qbb)
+                qbb = std.u64.clear_lowest(qbb)
+                list.push(rakta.types.Move.make(to - 8, to, rakta.types.PAWN, rakta.types.NO_PIECE, rakta.types.NO_PIECE, rakta.types.FLAG_NONE))
+            }
+            let dbl = (((pawns & rakta.attacks.RANK_2) << 8) & empty) << 8 & empty
+            while dbl != 0 {
+                let to = std.u64.trailing_zeros(dbl)
+                dbl = std.u64.clear_lowest(dbl)
+                list.push(rakta.types.Move.make(to - 16, to, rakta.types.PAWN, rakta.types.NO_PIECE, rakta.types.NO_PIECE, rakta.types.FLAG_DOUBLE_PUSH))
+            }
+        }
+
+        // Captures NW (+7)
+        let cap_nw = ((pawns & rakta.attacks.NOT_A_FILE) << 7) & enemy
+        let pnw = cap_nw & rakta.attacks.RANK_8
+        let nnw = cap_nw & (~rakta.attacks.RANK_8)
+        while pnw != 0 {
+            let to = std.u64.trailing_zeros(pnw)
+            pnw = std.u64.clear_lowest(pnw)
+            push_promos(mut list, to - 7, to, cap_piece_at(b, to), caps_only)
+        }
+        while nnw != 0 {
+            let to = std.u64.trailing_zeros(nnw)
+            nnw = std.u64.clear_lowest(nnw)
+            list.push(rakta.types.Move.make(to - 7, to, rakta.types.PAWN, cap_piece_at(b, to), rakta.types.NO_PIECE, rakta.types.FLAG_NONE))
+        }
+
+        // Captures NE (+9)
+        let cap_ne = ((pawns & rakta.attacks.NOT_H_FILE) << 9) & enemy
+        let pne = cap_ne & rakta.attacks.RANK_8
+        let nne = cap_ne & (~rakta.attacks.RANK_8)
+        while pne != 0 {
+            let to = std.u64.trailing_zeros(pne)
+            pne = std.u64.clear_lowest(pne)
+            push_promos(mut list, to - 9, to, cap_piece_at(b, to), caps_only)
+        }
+        while nne != 0 {
+            let to = std.u64.trailing_zeros(nne)
+            nne = std.u64.clear_lowest(nne)
+            list.push(rakta.types.Move.make(to - 9, to, rakta.types.PAWN, cap_piece_at(b, to), rakta.types.NO_PIECE, rakta.types.FLAG_NONE))
+        }
+
+        // En passant
+        if b.ep < 64 {
+            let ep_attackers = att.pawn_black[b.ep] & pawns
+            while ep_attackers != 0 {
+                let from = std.u64.trailing_zeros(ep_attackers)
+                ep_attackers = std.u64.clear_lowest(ep_attackers)
+                list.push(rakta.types.Move.make(from, b.ep, rakta.types.PAWN, rakta.types.PAWN, rakta.types.NO_PIECE, rakta.types.FLAG_EP))
+            }
+        }
+    } else {
+        // Black single pushes (-8)
+        let pushes = (pawns >> 8) & empty
+        let promo_pushes = pushes & rakta.attacks.RANK_1
+        let quiet_pushes = pushes & (~rakta.attacks.RANK_1)
+
+        let pbb = promo_pushes
+        while pbb != 0 {
+            let to = std.u64.trailing_zeros(pbb)
+            pbb = std.u64.clear_lowest(pbb)
+            push_promos(mut list, to + 8, to, rakta.types.NO_PIECE, caps_only)
+        }
+
+        if !caps_only {
+            let qbb = quiet_pushes
+            while qbb != 0 {
+                let to = std.u64.trailing_zeros(qbb)
+                qbb = std.u64.clear_lowest(qbb)
+                list.push(rakta.types.Move.make(to + 8, to, rakta.types.PAWN, rakta.types.NO_PIECE, rakta.types.NO_PIECE, rakta.types.FLAG_NONE))
+            }
+            let dbl = (((pawns & rakta.attacks.RANK_7) >> 8) & empty) >> 8 & empty
+            while dbl != 0 {
+                let to = std.u64.trailing_zeros(dbl)
+                dbl = std.u64.clear_lowest(dbl)
+                list.push(rakta.types.Move.make(to + 16, to, rakta.types.PAWN, rakta.types.NO_PIECE, rakta.types.NO_PIECE, rakta.types.FLAG_DOUBLE_PUSH))
+            }
+        }
+
+        // Captures SE (-7)
+        let cap_se = ((pawns & rakta.attacks.NOT_H_FILE) >> 7) & enemy
+        let pse = cap_se & rakta.attacks.RANK_1
+        let nse = cap_se & (~rakta.attacks.RANK_1)
+        while pse != 0 {
+            let to = std.u64.trailing_zeros(pse)
+            pse = std.u64.clear_lowest(pse)
+            push_promos(mut list, to + 7, to, cap_piece_at(b, to), caps_only)
+        }
+        while nse != 0 {
+            let to = std.u64.trailing_zeros(nse)
+            nse = std.u64.clear_lowest(nse)
+            list.push(rakta.types.Move.make(to + 7, to, rakta.types.PAWN, cap_piece_at(b, to), rakta.types.NO_PIECE, rakta.types.FLAG_NONE))
+        }
+
+        // Captures SW (-9)
+        let cap_sw = ((pawns & rakta.attacks.NOT_A_FILE) >> 9) & enemy
+        let psw = cap_sw & rakta.attacks.RANK_1
+        let nsw = cap_sw & (~rakta.attacks.RANK_1)
+        while psw != 0 {
+            let to = std.u64.trailing_zeros(psw)
+            psw = std.u64.clear_lowest(psw)
+            push_promos(mut list, to + 9, to, cap_piece_at(b, to), caps_only)
+        }
+        while nsw != 0 {
+            let to = std.u64.trailing_zeros(nsw)
+            nsw = std.u64.clear_lowest(nsw)
+            list.push(rakta.types.Move.make(to + 9, to, rakta.types.PAWN, cap_piece_at(b, to), rakta.types.NO_PIECE, rakta.types.FLAG_NONE))
+        }
+
+        // En passant
+        if b.ep < 64 {
+            let ep_attackers = att.pawn_white[b.ep] & pawns
+            while ep_attackers != 0 {
+                let from = std.u64.trailing_zeros(ep_attackers)
+                ep_attackers = std.u64.clear_lowest(ep_attackers)
+                list.push(rakta.types.Move.make(from, b.ep, rakta.types.PAWN, rakta.types.PAWN, rakta.types.NO_PIECE, rakta.types.FLAG_EP))
+            }
+        }
+    }
+}
+
+@inline
+fn emit_piece_moves(b: rakta.board.Board, piece: u64, from: u64, targets: u64, mut list: rakta.types.MoveList) {
+    let bb = targets
+    while bb != 0 {
+        let to = std.u64.trailing_zeros(bb)
+        bb = std.u64.clear_lowest(bb)
+        list.push(rakta.types.Move.make(from, to, piece, cap_piece_at(b, to), rakta.types.NO_PIECE, rakta.types.FLAG_NONE))
+    }
+}
+
+pub fn generate_moves(b: rakta.board.Board, att: rakta.attacks.Attacks, mut list: rakta.types.MoveList, caps_only: bool) {
+    list.len = 0
+    gen_pawns(b, att, mut list, caps_only)
+
+    let us = b.side
+    let base = us * 6
+    let target_mask = if caps_only { b.occ[us ^ 1] } else { ~b.occ[us] }
+
+    // Knights
+    let knights = b.pieces[base + rakta.types.KNIGHT]
+    while knights != 0 {
+        let from = std.u64.trailing_zeros(knights)
+        knights = std.u64.clear_lowest(knights)
+        emit_piece_moves(b, rakta.types.KNIGHT, from, att.knight[from] & target_mask, mut list)
+    }
+
+    // Bishops
+    let bishops = b.pieces[base + rakta.types.BISHOP]
+    while bishops != 0 {
+        let from = std.u64.trailing_zeros(bishops)
+        bishops = std.u64.clear_lowest(bishops)
+        emit_piece_moves(b, rakta.types.BISHOP, from, att.bishop(from, b.all_occ) & target_mask, mut list)
+    }
+
+    // Rooks
+    let rooks = b.pieces[base + rakta.types.ROOK]
+    while rooks != 0 {
+        let from = std.u64.trailing_zeros(rooks)
+        rooks = std.u64.clear_lowest(rooks)
+        emit_piece_moves(b, rakta.types.ROOK, from, att.rook(from, b.all_occ) & target_mask, mut list)
+    }
+
+    // Queens
+    let queens = b.pieces[base + rakta.types.QUEEN]
+    while queens != 0 {
+        let from = std.u64.trailing_zeros(queens)
+        queens = std.u64.clear_lowest(queens)
+        emit_piece_moves(b, rakta.types.QUEEN, from, att.queen(from, b.all_occ) & target_mask, mut list)
+    }
+
+    // King
+    let ksq = b.king_sq(us)
+    if ksq < 64 {
+        emit_piece_moves(b, rakta.types.KING, ksq, att.king[ksq] & target_mask, mut list)
+    }
+
+    // Castling
+    if !caps_only {
+        if us == rakta.types.WHITE {
+            if (b.castle & rakta.types.CASTLE_WK) != 0 {
+                if (b.all_occ & ((1u64 << 5) | (1u64 << 6))) == 0
+                    && !b.is_square_attacked(att, 4, rakta.types.BLACK)
+                    && !b.is_square_attacked(att, 5, rakta.types.BLACK)
+                    && !b.is_square_attacked(att, 6, rakta.types.BLACK) {
+                    list.push(rakta.types.Move.make(4, 6, rakta.types.KING, rakta.types.NO_PIECE, rakta.types.NO_PIECE, rakta.types.FLAG_KING_CASTLE))
+                }
+            }
+            if (b.castle & rakta.types.CASTLE_WQ) != 0 {
+                if (b.all_occ & ((1u64 << 1) | (1u64 << 2) | (1u64 << 3))) == 0
+                    && !b.is_square_attacked(att, 4, rakta.types.BLACK)
+                    && !b.is_square_attacked(att, 3, rakta.types.BLACK)
+                    && !b.is_square_attacked(att, 2, rakta.types.BLACK) {
+                    list.push(rakta.types.Move.make(4, 2, rakta.types.KING, rakta.types.NO_PIECE, rakta.types.NO_PIECE, rakta.types.FLAG_QUEEN_CASTLE))
+                }
+            }
+        } else {
+            if (b.castle & rakta.types.CASTLE_BK) != 0 {
+                if (b.all_occ & ((1u64 << 61) | (1u64 << 62))) == 0
+                    && !b.is_square_attacked(att, 60, rakta.types.WHITE)
+                    && !b.is_square_attacked(att, 61, rakta.types.WHITE)
+                    && !b.is_square_attacked(att, 62, rakta.types.WHITE) {
+                    list.push(rakta.types.Move.make(60, 62, rakta.types.KING, rakta.types.NO_PIECE, rakta.types.NO_PIECE, rakta.types.FLAG_KING_CASTLE))
+                }
+            }
+            if (b.castle & rakta.types.CASTLE_BQ) != 0 {
+                if (b.all_occ & ((1u64 << 57) | (1u64 << 58) | (1u64 << 59))) == 0
+                    && !b.is_square_attacked(att, 60, rakta.types.WHITE)
+                    && !b.is_square_attacked(att, 59, rakta.types.WHITE)
+                    && !b.is_square_attacked(att, 58, rakta.types.WHITE) {
+                    list.push(rakta.types.Move.make(60, 58, rakta.types.KING, rakta.types.NO_PIECE, rakta.types.NO_PIECE, rakta.types.FLAG_QUEEN_CASTLE))
+                }
+            }
+        }
+    }
+}
+
+fn attackers_to(b: rakta.board.Board, att: rakta.attacks.Attacks, sq: u64, occ: u64) -> u64 requires sq < 64 {
+    let wp = att.pawn_black[sq] & b.pieces[rakta.types.PAWN]
+    let bp = att.pawn_white[sq] & b.pieces[6 + rakta.types.PAWN]
+    let kn = att.knight[sq] & (b.pieces[rakta.types.KNIGHT] | b.pieces[6 + rakta.types.KNIGHT])
+    let kg = att.king[sq] & (b.pieces[rakta.types.KING] | b.pieces[6 + rakta.types.KING])
+    let bq = att.bishop(sq, occ) & (b.pieces[rakta.types.BISHOP] | b.pieces[6 + rakta.types.BISHOP] | b.pieces[rakta.types.QUEEN] | b.pieces[6 + rakta.types.QUEEN])
+    let rq = att.rook(sq, occ) & (b.pieces[rakta.types.ROOK] | b.pieces[6 + rakta.types.ROOK] | b.pieces[rakta.types.QUEEN] | b.pieces[6 + rakta.types.QUEEN])
+    wp | bp | kn | kg | bq | rq
+}
+
+pub fn see_ge(b: rakta.board.Board, att: rakta.attacks.Attacks, mv: rakta.types.Move, threshold: i32) -> bool {
+    if mv.flags() == rakta.types.FLAG_KING_CASTLE || mv.flags() == rakta.types.FLAG_QUEEN_CASTLE {
+        return threshold <= 0i32
+    }
+    let from = mv.from_sq()
+    let to = mv.to_sq()
+    let promo = mv.promo()
+    let cap = mv.captured()
+    if from >= 64 || to >= 64 { return false }
+
+    let swap: i32 = SEE_VAL[cap] - threshold
+    if promo < 6 {
+        swap += SEE_VAL[promo] - SEE_VAL[rakta.types.PAWN]
+    }
+    if swap < 0i32 { return false }
+
+    let next_victim = if promo < 6 { promo } else { mv.piece() }
+    swap = SEE_VAL[next_victim] - swap
+    if swap <= 0i32 { return true }
+
+    let occ = b.all_occ ^ (1u64 << from) ^ (1u64 << to)
+    if mv.flags() == rakta.types.FLAG_EP {
+        let ep_cap = if b.side == rakta.types.WHITE { to - 8 } else { to + 8 }
+        occ ^= 1u64 << ep_cap
+    }
+
+    let attackers = attackers_to(b, att, to, occ) & occ
+    let stm = b.side ^ 1
+    let res = 1i32 // 1 = original side wins, 0 = opponent wins
+
+    let diag_sliders = b.pieces[rakta.types.BISHOP] | b.pieces[6 + rakta.types.BISHOP] | b.pieces[rakta.types.QUEEN] | b.pieces[6 + rakta.types.QUEEN]
+    let orth_sliders = b.pieces[rakta.types.ROOK] | b.pieces[6 + rakta.types.ROOK] | b.pieces[rakta.types.QUEEN] | b.pieces[6 + rakta.types.QUEEN]
+
+    loop {
+        attackers &= occ
+        let stm_attackers = attackers & b.occ[stm]
+        if stm_attackers == 0 { break }
+
+        // Find least valuable attacker
+        let base = stm * 6
+        let mut_p: u64 = rakta.types.KING
+        let att_sq: u64 = 0
+        for p in 0..6 {
+            let cand = stm_attackers & b.pieces[base + p]
+            if cand != 0 {
+                mut_p = p
+                att_sq = std.u64.trailing_zeros(cand)
+                break
+            }
+        }
+        occ ^= 1u64 << att_sq
+
+        if mut_p == rakta.types.PAWN || mut_p == rakta.types.BISHOP || mut_p == rakta.types.QUEEN {
+            attackers |= att.bishop(to, occ) & diag_sliders
+        }
+        if mut_p == rakta.types.ROOK || mut_p == rakta.types.QUEEN {
+            attackers |= att.rook(to, occ) & orth_sliders
+        }
+
+        stm ^= 1
+        res ^= 1
+        swap = SEE_VAL[mut_p] - swap - 1i32
+        if swap >= 0i32 {
+            if mut_p == rakta.types.KING && (attackers & b.occ[stm]) != 0 {
+                res ^= 1
+            }
+            break
+        }
+        swap += 1i32
+    }
+
+    res == 1i32
+}
+
+pub fn perft(
+    mut b: rakta.board.Board,
+    att: rakta.attacks.Attacks,
+    z: rakta.zobrist.Zobrist,
+    pt: rakta.pesto.PestoTables,
+    depth: u64,
+) -> u64 {
+    if depth == 0 { return 1 }
+    let list = rakta.types.MoveList.new()
+    generate_moves(b, att, mut list, false)
+    if depth == 1 {
+        let count: u64 = 0
+        for i in 0..list.len {
+            if b.make_move(list.moves[i], att, z, pt) {
+                count += 1
+                b.unmake_move(z, pt)
+            }
+        }
+        return count
+    }
+    let nodes: u64 = 0
+    for i in 0..list.len {
+        if b.make_move(list.moves[i], att, z, pt) {
+            nodes += perft(mut b, att, z, pt, depth - 1)
+            b.unmake_move(z, pt)
+        }
+    }
+    nodes
+}
+
+test "perft suite correctness" {
+    let att = rakta.attacks.Attacks.new()
+    let z = rakta.zobrist.Zobrist.new()
+    let pt = rakta.pesto.PestoTables.new()
+    let b = rakta.board.Board.new(z, pt)
+
+    // Pos 1: Startpos
+    assert perft(mut b, att, z, pt, 1) == 20
+    assert perft(mut b, att, z, pt, 2) == 400
+    assert perft(mut b, att, z, pt, 3) == 8902
+
+    // Pos 2: Kiwipete
+    b.set_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", z, pt)
+    assert perft(mut b, att, z, pt, 1) == 48
+    assert perft(mut b, att, z, pt, 2) == 2039
+    assert perft(mut b, att, z, pt, 3) == 97862
+
+    // Pos 3: EP / discovered check edge cases
+    b.set_fen("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", z, pt)
+    assert perft(mut b, att, z, pt, 1) == 14
+    assert perft(mut b, att, z, pt, 2) == 191
+    assert perft(mut b, att, z, pt, 3) == 2812
+
+    // Pos 4: Promotions & castling rights
+    b.set_fen("r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", z, pt)
+    assert perft(mut b, att, z, pt, 1) == 6
+    assert perft(mut b, att, z, pt, 2) == 264
+    assert perft(mut b, att, z, pt, 3) == 9467
+
+    // Pos 5: Promotion + pins
+    b.set_fen("rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8", z, pt)
+    assert perft(mut b, att, z, pt, 1) == 44
+    assert perft(mut b, att, z, pt, 2) == 1486
+    assert perft(mut b, att, z, pt, 3) == 62379
+
+    // Pos 6
+    b.set_fen("r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10", z, pt)
+    assert perft(mut b, att, z, pt, 1) == 46
+    assert perft(mut b, att, z, pt, 2) == 2079
+    assert perft(mut b, att, z, pt, 3) == 89890
+}
+
+test "see basic exchanges" {
+    let att = rakta.attacks.Attacks.new()
+    let z = rakta.zobrist.Zobrist.new()
+    let pt = rakta.pesto.PestoTables.new()
+    let b = rakta.board.Board.new(z, pt)
+    // Queen captures pawn defended by pawn: 1k1r4/1pp4p/p7/4p3/8/P5P1/1PP4P/2K1R1Q1 w - - 0 1
+    // Simpler: white Qe2 (12), black pawn e5 (36) defended by black pawn d6 (43)
+    b.set_fen("4k3/8/3p4/4p3/8/8/4Q3/4K3 w - - 0 1", z, pt)
+    let qxe5 = rakta.types.Move.make(12, 36, rakta.types.QUEEN, rakta.types.PAWN, rakta.types.NO_PIECE, rakta.types.FLAG_NONE)
+    assert !see_ge(b, att, qxe5, 0i32)
+
+    // White Re1 (4) vs Black Re8 (60) capturing undefended pawn e5 (36): good
+    b.set_fen("4k3/8/8/4p3/8/8/8/4R2K w - - 0 1", z, pt)
+    let rxe5 = rakta.types.Move.make(4, 36, rakta.types.ROOK, rakta.types.PAWN, rakta.types.NO_PIECE, rakta.types.FLAG_NONE)
+    assert see_ge(b, att, rxe5, 0i32)
+}

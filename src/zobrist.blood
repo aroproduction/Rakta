@@ -1,0 +1,52 @@
+namespace rakta.zobrist
+
+pub struct Zobrist {
+    pub piece: [u64; 768],
+    pub castle: [u64; 16],
+    pub ep_file: [u64; 8],
+    pub side: u64,
+}
+
+@overflow(wrap)
+fn splitmix64(state: u64) -> (u64, u64) {
+    let next = state + 0x9e3779b97f4a7c15u64
+    let z = next
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z = z ^ (z >> 31)
+    (next, z)
+}
+
+pub fn Zobrist.new() -> Zobrist {
+    let piece = [0u64; 768]
+    let castle = [0u64; 16]
+    let ep_file = [0u64; 8]
+    let st: u64 = 0x52414b54415f424cu64
+    for i in 0..768 {
+        let (ns, v) = splitmix64(st)
+        st = ns
+        piece[i] = v
+    }
+    for i in 0..16 {
+        let (ns, v) = splitmix64(st)
+        st = ns
+        castle[i] = v
+    }
+    for i in 0..8 {
+        let (ns, v) = splitmix64(st)
+        st = ns
+        ep_file[i] = v
+    }
+    let (_, side) = splitmix64(st)
+    Zobrist {
+        piece: piece,
+        castle: castle,
+        ep_file: ep_file,
+        side: side,
+    }
+}
+
+@inline
+pub fn Zobrist.piece_key(z: Zobrist, cp: u64, sq: u64) -> u64 requires cp < 12 && sq < 64 {
+    z.piece[cp * 64 + sq]
+}

@@ -1,0 +1,169 @@
+namespace rakta.eval
+
+const PASSED_MG: [i32; 8] = [0i32, 5i32, 10i32, 20i32, 40i32, 75i32, 125i32, 0i32]
+const PASSED_EG: [i32; 8] = [0i32, 10i32, 20i32, 35i32, 65i32, 115i32, 185i32, 0i32]
+
+@inline
+fn pawn_attack_map(pawns: u64, color: u64) -> u64 {
+    if color == rakta.types.WHITE {
+        ((pawns & rakta.attacks.NOT_A_FILE) << 7) | ((pawns & rakta.attacks.NOT_H_FILE) << 9)
+    } else {
+        ((pawns & rakta.attacks.NOT_H_FILE) >> 7) | ((pawns & rakta.attacks.NOT_A_FILE) >> 9)
+    }
+}
+
+fn eval_side(
+    b: rakta.board.Board,
+    att: rakta.attacks.Attacks,
+    us: u64,
+) -> (i32, i32) requires us < 2 {
+    let them = us ^ 1
+    let base = us * 6
+    let them_base = them * 6
+
+    let my_pawns = b.pieces[base + rakta.types.PAWN]
+    let enemy_pawns = b.pieces[them_base + rakta.types.PAWN]
+    let enemy_pawn_atts = pawn_attack_map(enemy_pawns, them)
+    let mobility_area = ~(b.occ[us] | enemy_pawn_atts)
+
+    let mg = b.mg[us]
+    let eg = b.eg[us]
+
+    // Bishop pair
+    let bishops = b.pieces[base + rakta.types.BISHOP]
+    if std.u64.popcount(bishops) >= 2 {
+        mg += 25i32
+        eg += 42i32
+    }
+
+    // Doubled pawns (per file)
+    for f in 0..8 {
+        let on_file = std.u64.popcount(my_pawns & att.file_masks[f]).to_i32()
+        if on_file > 1 {
+            mg -= (on_file - 1) * 6i32
+            eg -= (on_file - 1) * 14i32
+        }
+    }
+
+    // Pawns: passed + isolated
+    let pb = my_pawns
+    while pb != 0 {
+        let sq = std.u64.trailing_zeros(pb)
+        pb = std.u64.clear_lowest(pb)
+        let f = sq & 7
+        let r = sq >> 3
+        let rel_r = if us == rakta.types.WHITE { r } else { 7 - r }
+        let passed_mask = if us == rakta.types.WHITE { att.passed_white[sq] } else { att.passed_black[sq] }
+        if (passed_mask & enemy_pawns) == 0 {
+            mg += PASSED_MG[rel_r]
+            eg += PASSED_EG[rel_r]
+        }
+        if (att.adj_file_masks[f] & my_pawns) == 0 {
+            mg -= 12i32
+            eg -= 16i32
+        }
+    }
+
+    // Knights: safe mobility
+    let kn = b.pieces[base + rakta.types.KNIGHT]
+    while kn != 0 {
+        let sq = std.u64.trailing_zeros(kn)
+        kn = std.u64.clear_lowest(kn)
+        let mob = std.u64.popcount(att.knight[sq] & mobility_area).to_i32()
+        mg += (mob - 4i32) * 4i32
+        eg += (mob - 4i32) * 4i32
+    }
+
+    // Bishops: safe mobility
+    let bs = bishops
+    while bs != 0 {
+        let sq = std.u64.trailing_zeros(bs)
+        bs = std.u64.clear_lowest(bs)
+        let mob = std.u64.popcount(att.bishop(sq, b.all_occ) & mobility_area).to_i32()
+        mg += (mob - 6i32) * 4i32
+        eg += (mob - 6i32) * 4i32
+    }
+
+    // Rooks: open/semi-open file, 7th rank, mobility
+    let rks = b.pieces[base + rakta.types.ROOK]
+    let ek_sq = b.king_sq(them)
+    let ek_r = ek_sq >> 3
+    let seventh_r: u64 = if us == rakta.types.WHITE { 6 } else { 1 }
+    let eighth_r: u64 = if us == rakta.types.WHITE { 7 } else { 0 }
+    while rks != 0 {
+        let sq = std.u64.trailing_zeros(rks)
+        rks = std.u64.clear_lowest(rks)
+        let f = sq & 7
+        let r = sq >> 3
+        let fmask = att.file_masks[f]
+        if (my_pawns & fmask) == 0 {
+            if (enemy_pawns & fmask) == 0 {
+                mg += 22i32
+                eg += 10i32
+            } else {
+                mg += 11i32
+                eg += 5i32
+            }
+        }
+        if r == seventh_r && (ek_r == eighth_r || (enemy_pawns & (0xffu64 << (seventh_r * 8))) != 0) {
+            mg += 14i32
+            eg += 24i32
+        }
+        let mob = std.u64.popcount(att.rook(sq, b.all_occ) & mobility_area).to_i32()
+        mg += (mob - 7i32) * 2i32
+        eg += (mob - 7i32) * 4i32
+    }
+
+    // Queens: safe mobility
+    let qs = b.pieces[base + rakta.types.QUEEN]
+    while qs != 0 {
+        let sq = std.u64.trailing_zeros(qs)
+        qs = std.u64.clear_lowest(qs)
+        let mob = std.u64.popcount(att.queen(sq, b.all_occ) & mobility_area).to_i32()
+        mg += (mob - 14i32) * 1i32
+        eg += (mob - 14i32) * 2i32
+    }
+
+    // King safety: pawn shield + open file near king (MG)
+    let ksq = b.king_sq(us)
+    let kf = ksq & 7
+    let kr = ksq >> 3
+    let home_r: u64 = if us == rakta.types.WHITE { 0 } else { 7 }
+    let shield_r1: u64 = if us == rakta.types.WHITE { 1 } else { 6 }
+    let shield_r2: u64 = if us == rakta.types.WHITE { 2 } else { 5 }
+    if kr == home_r || kr == shield_r1 {
+        let king_files = att.file_masks[kf] | att.adj_file_masks[kf]
+        let s1 = std.u64.popcount(my_pawns & king_files & (0xffu64 << (shield_r1 * 8))).to_i32()
+        let s2 = std.u64.popcount(my_pawns & king_files & (0xffu64 << (shield_r2 * 8))).to_i32()
+        mg += s1 * 12i32 + s2 * 6i32
+    }
+    if (my_pawns & att.file_masks[kf]) == 0 {
+        mg -= 16i32
+    }
+
+    (mg, eg)
+}
+
+pub fn evaluate(b: rakta.board.Board, att: rakta.attacks.Attacks) -> i32 {
+    let (w_mg, w_eg) = eval_side(b, att, rakta.types.WHITE)
+    let (b_mg, b_eg) = eval_side(b, att, rakta.types.BLACK)
+
+    let mg = if b.side == rakta.types.WHITE { w_mg - b_mg + 12i32 } else { b_mg - w_mg + 12i32 }
+    let eg = if b.side == rakta.types.WHITE { w_eg - b_eg + 6i32 } else { b_eg - w_eg + 6i32 }
+
+    let p = if b.phase > 24i32 { 24i32 } else if b.phase < 0i32 { 0i32 } else { b.phase }
+    (mg * p + eg * (24i32 - p)) / 24i32
+}
+
+test "evaluation symmetry and basic sanity" {
+    let att = rakta.attacks.Attacks.new()
+    let z = rakta.zobrist.Zobrist.new()
+    let pt = rakta.pesto.PestoTables.new()
+    let b = rakta.board.Board.new(z, pt)
+    // Startpos only has tempo bonus (+12 MG -> +12 cp at phase 24)
+    assert evaluate(b, att) == 12i32
+
+    // Extra queen gives big positive score for White
+    b.set_fen("4k3/8/8/8/8/8/4Q3/4K3 w - - 0 1", z, pt)
+    assert evaluate(b, att) > 800i32
+}

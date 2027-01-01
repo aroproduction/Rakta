@@ -1,0 +1,303 @@
+namespace rakta.uci
+
+const BENCH_FENS: [str; 8] = [
+    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+    "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+    "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+    "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+    "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+    "r1bqk2r/pp1nbppp/2p1pn2/3p4/2PP4/2N1PN2/PP2BPPP/R1BQK2R w KQkq - 2 7",
+    "4k3/2p2p2/p2p4/1p1Pp3/4P3/1P3P2/P1P3P1/4K3 w - - 0 1",
+]
+
+@inline
+fn out(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(text)?
+}
+
+@inline
+fn parse_u64_or(s: str, fb: u64) -> u64 {
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } => fb,
+        std.Overflow { .. } => fb,
+    }
+}
+
+@inline
+fn parse_i64_or(s: str, fb: i64) -> i64 {
+    std.num.parse_i64(s) catch {
+        std.Malformed { .. } => fb,
+        std.Overflow { .. } => fb,
+    }
+}
+
+fn parse_uci_move(
+    mut b: rakta.board.Board,
+    att: rakta.attacks.Attacks,
+    z: rakta.zobrist.Zobrist,
+    pt: rakta.pesto.PestoTables,
+    uci_str: str,
+) -> Option<rakta.types.Move> {
+    let list = rakta.types.MoveList.new()
+    rakta.movegen.generate_moves(b, att, mut list, false)
+    for i in 0..list.len {
+        let m = list.moves[i]
+        if m.to_uci() == uci_str {
+            if b.make_move(m, att, z, pt) {
+                b.unmake_move(z, pt)
+                return .Some(m)
+            }
+        }
+    }
+    .None
+}
+
+fn handle_position(
+    mut b: rakta.board.Board,
+    s: rakta.search.Search,
+    tokens: [str],
+) {
+    if tokens.len() < 2 { return }
+    let idx: u64 = 1
+    if tokens[idx] == "startpos" {
+        b.set_fen(rakta.board.START_FEN, s.z, s.pt)
+        idx += 1
+    } else if tokens[idx] == "fen" {
+        idx += 1
+        let fen_buf = std.bytes.Bytes.with_capacity(96)
+        let first = true
+        while idx < tokens.len() && tokens[idx] != "moves" {
+            if !first { fen_buf.push_byte(' ') }
+            fen_buf.push_str(tokens[idx])
+            first = false
+            idx += 1
+        }
+        let fen = fen_buf.to_str() catch { std.Malformed { .. } => rakta.board.START_FEN }
+        b.set_fen(fen, s.z, s.pt)
+    }
+
+    if idx < tokens.len() && tokens[idx] == "moves" {
+        idx += 1
+        while idx < tokens.len() {
+            if parse_uci_move(mut b, s.att, s.z, s.pt, tokens[idx]) is .Some(m) {
+                let _ = b.make_move(m, s.att, s.z, s.pt)
+            }
+            idx += 1
+        }
+        b.ply = 0
+    }
+}
+
+fn compute_limits(b: rakta.board.Board, tokens: [str]) -> rakta.search.SearchLimits {
+    let max_depth: i32 = 64i32
+    let movetime: u64 = 0u64
+    let wtime: u64 = 0u64
+    let btime: u64 = 0u64
+    let winc: u64 = 0u64
+    let binc: u64 = 0u64
+    let movestogo: u64 = 0u64
+    let max_nodes: u64 = 0u64
+    let has_clock = false
+    let infinite = false
+
+    let i: u64 = 1
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if tok == "infinite" {
+            infinite = true
+            i += 1
+        } else if tok == "depth" && i + 1 < tokens.len() {
+            max_depth = parse_i64_or(tokens[i + 1], 64).to_i32()
+            i += 2
+        } else if tok == "nodes" && i + 1 < tokens.len() {
+            max_nodes = parse_u64_or(tokens[i + 1], 0)
+            i += 2
+        } else if tok == "movetime" && i + 1 < tokens.len() {
+            movetime = parse_u64_or(tokens[i + 1], 0)
+            i += 2
+        } else if tok == "wtime" && i + 1 < tokens.len() {
+            wtime = parse_u64_or(tokens[i + 1], 0)
+            has_clock = true
+            i += 2
+        } else if tok == "btime" && i + 1 < tokens.len() {
+            btime = parse_u64_or(tokens[i + 1], 0)
+            has_clock = true
+            i += 2
+        } else if tok == "winc" && i + 1 < tokens.len() {
+            winc = parse_u64_or(tokens[i + 1], 0)
+            i += 2
+        } else if tok == "binc" && i + 1 < tokens.len() {
+            binc = parse_u64_or(tokens[i + 1], 0)
+            i += 2
+        } else if tok == "movestogo" && i + 1 < tokens.len() {
+            movestogo = parse_u64_or(tokens[i + 1], 0)
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    if infinite {
+        return rakta.search.SearchLimits { max_depth: max_depth, soft_ms: 0, hard_ms: 0, max_nodes: max_nodes }
+    }
+    if movetime > 0 {
+        let hard = if movetime > 15 { movetime - 10 } else { 5 }
+        return rakta.search.SearchLimits { max_depth: max_depth, soft_ms: hard, hard_ms: hard, max_nodes: max_nodes }
+    }
+    if has_clock {
+        let my_time = if b.side == rakta.types.WHITE { wtime } else { btime }
+        let my_inc = if b.side == rakta.types.WHITE { winc } else { binc }
+        let overhead: u64 = 25
+        if my_time <= 50 {
+            let h = if my_time > 10 { my_time / 2 } else { 5 }
+            return rakta.search.SearchLimits { max_depth: max_depth, soft_ms: h, hard_ms: h, max_nodes: max_nodes }
+        }
+        let avail = my_time - overhead
+        let mtg = if movestogo > 0 { movestogo } else { 28 }
+        let base = avail / mtg + (my_inc * 3) / 4
+        let soft = if base < avail / 2 { base } else { avail / 2 }
+        let hard_cand = base * 3
+        let hard_cap = (avail * 3) / 4
+        let hard = if hard_cand < hard_cap { hard_cand } else { hard_cap }
+        if soft < 5 { soft = 5 }
+        if hard < soft { hard = soft }
+        return rakta.search.SearchLimits { max_depth: max_depth, soft_ms: soft, hard_ms: hard, max_nodes: max_nodes }
+    }
+
+    rakta.search.SearchLimits { max_depth: max_depth, soft_ms: 0, hard_ms: 0, max_nodes: max_nodes }
+}
+
+fn handle_setoption(mut s: rakta.search.Search, tokens: [str]) {
+    let i: u64 = 1
+    let name = ""
+    let value = ""
+    while i < tokens.len() {
+        if tokens[i] == "name" && i + 1 < tokens.len() {
+            name = tokens[i + 1]
+            i += 2
+        } else if tokens[i] == "value" && i + 1 < tokens.len() {
+            value = tokens[i + 1]
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if name == "Hash" || name == "hash" {
+        let mb = parse_u64_or(value, 64)
+        let clamped = if mb < 1 { 1 } else if mb > 1024 { 1024 } else { mb }
+        s.tt.resize(clamped)
+    }
+}
+
+pub fn run_bench(depth: i32) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let s = rakta.search.Search.new(16)
+    let b = rakta.board.Board.new(s.z, s.pt)
+    let stop_req = std.sync.Atomic.new(false)
+    let timer = std.time.Timer.start()
+    let total_nodes: u64 = 0
+    for i in 0..8 {
+        b.set_fen(BENCH_FENS[i], s.z, s.pt)
+        let r = s.think(mut b, rakta.search.SearchLimits { max_depth: depth, soft_ms: 0, hard_ms: 0, max_nodes: 0 }, stop_req, false)?
+        total_nodes += r.nodes
+    }
+    let ms = timer.elapsed_ms()
+    let t = if ms == 0 { 1 } else { ms }
+    let nps = (total_nodes * 1000) / t
+    out("bench depth $depth nodes $total_nodes time $ms ms nps $nps\n")?
+}
+
+pub fn run_perft(depth: u64) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let att = rakta.attacks.Attacks.new()
+    let z = rakta.zobrist.Zobrist.new()
+    let pt = rakta.pesto.PestoTables.new()
+    let b = rakta.board.Board.new(z, pt)
+    let timer = std.time.Timer.start()
+    let nodes = rakta.movegen.perft(mut b, att, z, pt, depth)
+    let ms = timer.elapsed_ms()
+    let t = if ms == 0 { 1 } else { ms }
+    let nps = (nodes * 1000) / t
+    out("perft($depth) = $nodes in $ms ms ($nps nps)\n")?
+}
+
+fn split_tokens(line: str) -> Vec<str> {
+    let raw = line.trim().split(" ")
+    let out_toks = Vec.new()
+    for t in raw {
+        let tt = t.trim()
+        if !tt.is_empty() {
+            out_toks.push(tt)
+        }
+    }
+    out_toks
+}
+
+pub fn uci_loop() needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let s = rakta.search.Search.new(64)
+    let b = rakta.board.Board.new(s.z, s.pt)
+    let stop_req = std.sync.Atomic.new(false)
+    let reader = std.io.StdinLineReader.new(std.io.Options.default())
+
+    loop {
+        let line_opt = reader.next_line() catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+            std.io.TooLong { .. } => .None,
+        }
+        let .Some(line) = line_opt else { break }
+        let tokens = split_tokens(line)
+        if tokens.len() == 0 { continue }
+
+        let cmd = tokens[0]
+        if cmd == "uci" {
+            out("id name Rakta 0.1\n")?
+            out("id author Aritra\n")?
+            out("option name Hash type spin default 64 min 1 max 1024\n")?
+            out("option name Threads type spin default 1 min 1 max 1\n")?
+            out("uciok\n")?
+        } else if cmd == "isready" {
+            out("readyok\n")?
+        } else if cmd == "ucinewgame" {
+            b.set_fen(rakta.board.START_FEN, s.z, s.pt)
+            s.clear_state()
+        } else if cmd == "setoption" {
+            handle_setoption(mut s, tokens)
+        } else if cmd == "position" {
+            handle_position(mut b, s, tokens)
+        } else if cmd == "go" {
+            stop_req.store(false, .Relaxed)
+            let limits = compute_limits(b, tokens)
+            let res = s.think(mut b, limits, stop_req, true)?
+            out("bestmove ${res.best_move.to_uci()}\n")?
+        } else if cmd == "stop" {
+            stop_req.store(true, .Release)
+        } else if cmd == "perft" {
+            let d = if tokens.len() > 1 { parse_u64_or(tokens[1], 5) } else { 5 }
+            let timer = std.time.Timer.start()
+            let nodes = rakta.movegen.perft(mut b, s.att, s.z, s.pt, d)
+            let ms = timer.elapsed_ms()
+            let t = if ms == 0 { 1 } else { ms }
+            out("perft($d) = $nodes in $ms ms (${(nodes * 1000) / t} nps)\n")?
+        } else if cmd == "bench" {
+            let d = if tokens.len() > 1 { parse_i64_or(tokens[1], 7).to_i32() } else { 7i32 }
+            run_bench(d)?
+        } else if cmd == "eval" {
+            let sc = rakta.eval.evaluate(b, s.att)
+            out("eval: $sc cp\n")?
+        } else if cmd == "quit" {
+            break
+        }
+    }
+}
+
+test "uci move parsing and time control calculation" {
+    let s = rakta.search.Search.new(1)
+    let b = rakta.board.Board.new(s.z, s.pt)
+    let toks: Vec<str> = ["position", "startpos", "moves", "e2e4", "e7e5"]
+    handle_position(mut b, s, toks)
+    assert b.side == rakta.types.WHITE
+    assert b.hply == 2
+    let go_toks: Vec<str> = ["go", "wtime", "60000", "btime", "60000", "winc", "1000", "binc", "1000"]
+    let lim = compute_limits(b, go_toks)
+    assert lim.soft_ms > 1000 && lim.hard_ms >= lim.soft_ms
+}

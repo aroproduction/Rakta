@@ -1,0 +1,159 @@
+namespace rakta.tt
+
+pub const BOUND_NONE: u8 = 0u8
+pub const BOUND_EXACT: u8 = 1u8
+pub const BOUND_LOWER: u8 = 2u8
+pub const BOUND_UPPER: u8 = 3u8
+
+@derive(Copy, Eq)
+pub struct TTEntry {
+    pub key: u64,
+    pub mv: u32,
+    pub score: i16,
+    pub depth: u8,
+    pub meta: u8,
+}
+
+const EMPTY_ENTRY: TTEntry = TTEntry {
+    key: 0u64,
+    mv: 0u32,
+    score: 0i16,
+    depth: 0u8,
+    meta: 0u8,
+}
+
+@inline
+fn entry_bound(meta: u8) -> u8 { meta & 3u8 }
+
+@inline
+fn entry_age(meta: u8) -> u8 { meta >> 2u8 }
+
+@inline
+fn pack_meta(bound: u8, age: u8) -> u8 { (bound & 3u8) | ((age & 63u8) << 2u8) }
+
+pub struct TransTable {
+    pub entries: Vec<TTEntry>,
+    pub mask: u64,
+    pub age: u8,
+}
+
+pub fn TransTable.new(mb: u64) -> TransTable {
+    let tt = TransTable {
+        entries: Vec.new(),
+        mask: 0u64,
+        age: 0u8,
+    }
+    tt.resize(mb)
+    tt
+}
+
+pub fn TransTable.resize(mut tt: TransTable, mb: u64) {
+    let bytes = mb * 1024 * 1024
+    let raw_count = bytes / 16
+    let count: u64 = 1024
+    while (count * 2) <= raw_count {
+        count *= 2
+    }
+    tt.entries = Vec.filled(count, EMPTY_ENTRY)
+    tt.mask = count - 1
+    tt.age = 0u8
+}
+
+pub fn TransTable.clear(mut tt: TransTable) {
+    for i in 0..tt.entries.len() {
+        tt.entries[i] = EMPTY_ENTRY
+    }
+    tt.age = 0u8
+}
+
+pub fn TransTable.new_search(mut tt: TransTable) {
+    tt.age = (tt.age + 1u8) & 63u8
+}
+
+@inline
+pub fn score_to_tt(score: i32, ply: u64) -> i16 {
+    let p = ply.to_i32()
+    if score > rakta.types.MATE_THRESHOLD {
+        (score + p).to_i16()
+    } else if score < -rakta.types.MATE_THRESHOLD {
+        (score - p).to_i16()
+    } else {
+        score.to_i16()
+    }
+}
+
+@inline
+pub fn score_from_tt(score: i16, ply: u64) -> i32 {
+    let s = score.to_i32()
+    let p = ply.to_i32()
+    if s > rakta.types.MATE_THRESHOLD {
+        s - p
+    } else if s < -rakta.types.MATE_THRESHOLD {
+        s + p
+    } else {
+        s
+    }
+}
+
+@inline
+pub fn TransTable.probe(tt: TransTable, key: u64) -> TTEntry {
+    tt.entries[key & tt.mask]
+}
+
+pub fn TransTable.store(
+    mut tt: TransTable,
+    key: u64,
+    mv: rakta.types.Move,
+    score: i32,
+    depth: i32,
+    bound: u8,
+    ply: u64,
+) {
+    let idx = key & tt.mask
+    let old = tt.entries[idx]
+    let d: u8 = if depth <= 0 { 0u8 } else if depth > 255 { 255u8 } else { depth.to_u8() }
+
+    let replace = old.key == 0u64
+        || old.key == key
+        || entry_age(old.meta) != tt.age
+        || bound == BOUND_EXACT
+        || (d.to_i32() + 2i32) >= old.depth.to_i32()
+
+    if !replace { return }
+
+    // Preserve existing move on same-key miss if new move is NONE
+    let final_mv = if mv.raw == 0u32 && old.key == key { old.mv } else { mv.raw }
+
+    tt.entries[idx] = TTEntry {
+        key: key,
+        mv: final_mv,
+        score: score_to_tt(score, ply),
+        depth: d,
+        meta: pack_meta(bound, tt.age),
+    }
+}
+
+pub fn TransTable.hashfull(tt: TransTable) -> u64 {
+    let sample: u64 = if tt.entries.len() < 1000 { tt.entries.len() } else { 1000 }
+    if sample == 0 { return 0 }
+    let used: u64 = 0
+    for i in 0..sample {
+        let e = tt.entries[i]
+        if e.key != 0u64 && entry_age(e.meta) == tt.age {
+            used += 1
+        }
+    }
+    (used * 1000) / sample
+}
+
+test "tt store, probe, and mate score normalization" {
+    let tt = TransTable.new(1)
+    let m = rakta.types.Move.make(12, 28, rakta.types.PAWN, rakta.types.NO_PIECE, rakta.types.NO_PIECE, rakta.types.FLAG_DOUBLE_PUSH)
+    let key: u64 = 0x123456789abcdef0u64
+    tt.store(key, m, 28995i32, 6i32, BOUND_EXACT, 5)
+    let hit = tt.probe(key)
+    assert hit.key == key
+    assert hit.mv == m.raw
+    assert score_from_tt(hit.score, 5) == 28995i32
+    assert score_from_tt(hit.score, 3) == 28997i32
+}

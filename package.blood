@@ -1,0 +1,5 @@
+Package {
+    name: "rakta"
+    version: "0.1.0"
+    entry: "rakta.main"
+}

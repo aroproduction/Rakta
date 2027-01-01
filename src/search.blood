@@ -1,0 +1,678 @@
+namespace rakta.search
+
+const MVV_LVA: [i32; 49] = [
+    // victim P, N, B, R, Q, K, NONE x attacker P, N, B, R, Q, K, NONE
+    105i32, 104i32, 103i32, 102i32, 101i32, 100i32, 0i32,
+    205i32, 204i32, 203i32, 202i32, 201i32, 200i32, 0i32,
+    305i32, 304i32, 303i32, 302i32, 301i32, 300i32, 0i32,
+    405i32, 404i32, 403i32, 402i32, 401i32, 400i32, 0i32,
+    505i32, 504i32, 503i32, 502i32, 501i32, 500i32, 0i32,
+    0i32,   0i32,   0i32,   0i32,   0i32,   0i32,   0i32,
+    0i32,   0i32,   0i32,   0i32,   0i32,   0i32,   0i32,
+]
+
+const SEE_VAL: [i32; 7] = [100i32, 320i32, 330i32, 500i32, 900i32, 20000i32, 0i32]
+const MAX_HISTORY: i32 = 16384i32
+
+fn ln_approx(x: f64) -> f64 {
+    if x <= 1.0 { return 0.0 }
+    // Range reduce x = m * 2^k with m in [1, 2)
+    let v = x
+    let k: f64 = 0.0
+    while v >= 2.0 { v *= 0.5; k += 1.0 }
+    // atanh series: ln(v) = 2 * (y + y^3/3 + y^5/5 + y^7/7) where y = (v-1)/(v+1)
+    let y = (v - 1.0) / (v + 1.0)
+    let y2 = y * y
+    let term = y
+    let sum = y
+    term *= y2; sum += term / 3.0
+    term *= y2; sum += term / 5.0
+    term *= y2; sum += term / 7.0
+    2.0 * sum + k * 0.6931471805599453
+}
+
+@derive(Copy)
+pub struct SearchLimits {
+    pub max_depth: i32,
+    pub soft_ms: u64,
+    pub hard_ms: u64,
+    pub max_nodes: u64,
+}
+
+@derive(Copy)
+pub struct SearchResult {
+    pub best_move: rakta.types.Move,
+    pub score: i32,
+    pub depth: i32,
+    pub nodes: u64,
+}
+
+pub struct Search {
+    pub att: rakta.attacks.Attacks,
+    pub z: rakta.zobrist.Zobrist,
+    pub pt: rakta.pesto.PestoTables,
+    pub tt: rakta.tt.TransTable,
+    pub killers: [rakta.types.Move; 256],
+    pub history: [i32; 8192],
+    pub countermoves: [rakta.types.Move; 4096],
+    pub eval_stack: [i32; 128],
+    pub pv_table: [rakta.types.Move; 16384],
+    pub pv_len: [u64; 128],
+    pub lmr_table: [i32; 4096],
+    pub nodes: u64,
+    pub seldepth: u64,
+    pub stop: bool,
+    pub hard_ms: u64,
+    pub max_nodes: u64,
+    pub timer: std.time.Timer,
+}
+
+pub fn Search.new(hash_mb: u64) -> Search {
+    let lmr = [0i32; 4096]
+    for d in 1..64 {
+        let ld = ln_approx(d.to_f64())
+        for m in 1..64 {
+            let lm = ln_approx(m.to_f64())
+            let r = (0.75 + ld * lm / 2.25).to_i32()
+            lmr[d * 64 + m] = if r < 0i32 { 0i32 } else { r }
+        }
+    }
+    Search {
+        att: rakta.attacks.Attacks.new(),
+        z: rakta.zobrist.Zobrist.new(),
+        pt: rakta.pesto.PestoTables.new(),
+        tt: rakta.tt.TransTable.new(hash_mb),
+        killers: [rakta.types.MOVE_NONE; 256],
+        history: [0i32; 8192],
+        countermoves: [rakta.types.MOVE_NONE; 4096],
+        eval_stack: [0i32; 128],
+        pv_table: [rakta.types.MOVE_NONE; 16384],
+        pv_len: [0u64; 128],
+        lmr_table: lmr,
+        nodes: 0u64,
+        seldepth: 0u64,
+        stop: false,
+        hard_ms: 0u64,
+        max_nodes: 0u64,
+        timer: std.time.Timer { start_ns: 0u64 },
+    }
+}
+
+pub fn Search.clear_state(mut s: Search) {
+    s.tt.clear()
+    for i in 0..256 { s.killers[i] = rakta.types.MOVE_NONE }
+    for i in 0..8192 { s.history[i] = 0i32 }
+    for i in 0..4096 { s.countermoves[i] = rakta.types.MOVE_NONE }
+}
+
+@inline
+fn lmr_reduction(s: Search, depth: i32, move_num: u64) -> i32 {
+    let d: u64 = if depth >= 63 { 63 } else if depth <= 0 { 0 } else { depth.to_u64() }
+    let m: u64 = if move_num >= 63 { 63 } else { move_num }
+    s.lmr_table[d * 64 + m]
+}
+
+@inline
+fn Search.update_history(mut s: Search, side: u64, from: u64, to: u64, bonus: i32) {
+    let idx = (side << 12) | (from << 6) | to
+    let cur = s.history[idx]
+    let abs_b = if bonus < 0 { -bonus } else { bonus }
+    s.history[idx] = cur + bonus - (cur * abs_b) / MAX_HISTORY
+}
+
+fn score_moves(
+    s: Search,
+    b: rakta.board.Board,
+    mut list: rakta.types.MoveList,
+    tt_move: rakta.types.Move,
+    ply: u64,
+    prev_move: rakta.types.Move,
+) {
+    let cm = if prev_move.raw != 0u32 {
+        let cm_idx = ((b.side ^ 1) << 11) | (prev_move.piece() << 6) | prev_move.to_sq()
+        if cm_idx < 4096 { s.countermoves[cm_idx] } else { rakta.types.MOVE_NONE }
+    } else {
+        rakta.types.MOVE_NONE
+    }
+    let k1 = if ply < rakta.types.MAX_PLY { s.killers[ply * 2] } else { rakta.types.MOVE_NONE }
+    let k2 = if ply < rakta.types.MAX_PLY { s.killers[ply * 2 + 1] } else { rakta.types.MOVE_NONE }
+
+    for i in 0..list.len {
+        let m = list.moves[i]
+        if m.raw == tt_move.raw && tt_move.raw != 0u32 {
+            list.scores[i] = 10_000_000i32
+        } else if m.is_capture() || m.promo() == rakta.types.QUEEN {
+            let cap = m.captured()
+            let att_p = m.piece()
+            let mvv = MVV_LVA[cap * 7 + att_p] + (if m.promo() == rakta.types.QUEEN { 900i32 } else { 0i32 })
+            if rakta.movegen.see_ge(b, s.att, m, 0i32) {
+                list.scores[i] = 1_000_000i32 + mvv
+            } else {
+                list.scores[i] = -1_000_000i32 + mvv
+            }
+        } else if m.raw == k1.raw && k1.raw != 0u32 {
+            list.scores[i] = 900_000i32
+        } else if m.raw == k2.raw && k2.raw != 0u32 {
+            list.scores[i] = 850_000i32
+        } else if m.raw == cm.raw && cm.raw != 0u32 {
+            list.scores[i] = 800_000i32
+        } else {
+            let idx = (b.side << 12) | (m.from_sq() << 6) | m.to_sq()
+            list.scores[i] = s.history[idx]
+        }
+    }
+}
+
+fn score_qmoves(s: Search, b: rakta.board.Board, mut list: rakta.types.MoveList, tt_move: rakta.types.Move) {
+    for i in 0..list.len {
+        let m = list.moves[i]
+        if m.raw == tt_move.raw && tt_move.raw != 0u32 {
+            list.scores[i] = 10_000_000i32
+        } else {
+            let cap = m.captured()
+            let att_p = m.piece()
+            list.scores[i] = 1_000_000i32 + MVV_LVA[cap * 7 + att_p] + (if m.promo() == rakta.types.QUEEN { 900i32 } else { 0i32 })
+        }
+    }
+}
+
+@inline
+fn pick_best(mut list: rakta.types.MoveList, idx: u64) -> rakta.types.Move {
+    let best_i = idx
+    let best_s = list.scores[idx]
+    for j in (idx + 1)..list.len {
+        if list.scores[j] > best_s {
+            best_s = list.scores[j]
+            best_i = j
+        }
+    }
+    if best_i != idx {
+        let tmp_m = list.moves[idx]
+        let tmp_s = list.scores[idx]
+        list.moves[idx] = list.moves[best_i]
+        list.scores[idx] = list.scores[best_i]
+        list.moves[best_i] = tmp_m
+        list.scores[best_i] = tmp_s
+    }
+    list.moves[idx]
+}
+
+fn Search.check_stop(mut s: Search, stop_req: std.sync.Atomic<bool>) needs { std.sys.Clock } {
+    if stop_req.load(.Relaxed) {
+        s.stop = true
+        return
+    }
+    if s.max_nodes > 0 && s.nodes >= s.max_nodes {
+        s.stop = true
+        return
+    }
+    if s.hard_ms > 0 && s.timer.elapsed_ms() >= s.hard_ms {
+        s.stop = true
+    }
+}
+
+fn quiesce(
+    mut s: Search,
+    mut b: rakta.board.Board,
+    alpha_in: i32,
+    beta: i32,
+    stop_req: std.sync.Atomic<bool>,
+) -> i32 needs { std.sys.Clock } {
+    if (s.nodes & 2047) == 0 { s.check_stop(stop_req) }
+    if s.stop { return 0i32 }
+
+    s.nodes += 1
+    let ply = b.ply
+    if ply > s.seldepth { s.seldepth = ply }
+    if ply >= rakta.types.MAX_PLY - 1 {
+        return rakta.eval.evaluate(b, s.att)
+    }
+
+    let is_pv = (beta - alpha_in) > 1i32
+    let orig_alpha = alpha_in
+    let alpha = alpha_in
+
+    let tte = s.tt.probe(b.hash)
+    let tt_hit = tte.key == b.hash
+    let tt_move = if tt_hit { rakta.types.Move { raw: tte.mv } } else { rakta.types.MOVE_NONE }
+    if tt_hit && !is_pv {
+        let tt_score = rakta.tt.score_from_tt(tte.score, ply)
+        let bound = tte.meta & 3u8
+        if bound == rakta.tt.BOUND_EXACT { return tt_score }
+        if bound == rakta.tt.BOUND_LOWER && tt_score >= beta { return tt_score }
+        if bound == rakta.tt.BOUND_UPPER && tt_score <= alpha { return tt_score }
+    }
+
+    let in_check = b.in_check(s.att, b.side)
+    let stand_pat = if in_check { -rakta.types.INF_SCORE } else { rakta.eval.evaluate(b, s.att) }
+    let best_score = stand_pat
+
+    if !in_check {
+        if stand_pat >= beta { return stand_pat }
+        if stand_pat > alpha { alpha = stand_pat }
+    }
+
+    let list = rakta.types.MoveList.new()
+    rakta.movegen.generate_moves(b, s.att, mut list, !in_check)
+    score_qmoves(s, b, mut list, tt_move)
+
+    let best_move = rakta.types.MOVE_NONE
+    let legal: u64 = 0
+
+    for i in 0..list.len {
+        let m = pick_best(mut list, i)
+        if !in_check {
+            if !rakta.movegen.see_ge(b, s.att, m, 0i32) { continue }
+            if !m.is_promo() && (stand_pat + SEE_VAL[m.captured()] + 200i32) < alpha {
+                continue
+            }
+        }
+        if !b.make_move(m, s.att, s.z, s.pt) { continue }
+        legal += 1
+        let score = -quiesce(mut s, mut b, -beta, -alpha, stop_req)
+        b.unmake_move(s.z, s.pt)
+        if s.stop { return 0i32 }
+
+        if score > best_score {
+            best_score = score
+            best_move = m
+            if score > alpha {
+                alpha = score
+                if score >= beta { break }
+            }
+        }
+    }
+
+    if in_check && legal == 0 {
+        return -rakta.types.MATE_SCORE + ply.to_i32()
+    }
+
+    let bound = if best_score >= beta {
+        rakta.tt.BOUND_LOWER
+    } else if alpha > orig_alpha {
+        rakta.tt.BOUND_EXACT
+    } else {
+        rakta.tt.BOUND_UPPER
+    }
+    s.tt.store(b.hash, best_move, best_score, 0i32, bound, ply)
+    best_score
+}
+
+fn negamax(
+    mut s: Search,
+    mut b: rakta.board.Board,
+    alpha_in: i32,
+    beta_in: i32,
+    depth_in: i32,
+    prev_move: rakta.types.Move,
+    do_null: bool,
+    stop_req: std.sync.Atomic<bool>,
+) -> i32 needs { std.sys.Clock } {
+    if (s.nodes & 2047) == 0 { s.check_stop(stop_req) }
+    if s.stop { return 0i32 }
+
+    let ply = b.ply
+    s.pv_len[ply] = ply
+
+    if depth_in <= 0i32 {
+        return quiesce(mut s, mut b, alpha_in, beta_in, stop_req)
+    }
+
+    s.nodes += 1
+    if ply > s.seldepth { s.seldepth = ply }
+
+    let is_root = ply == 0
+    let is_pv = (beta_in - alpha_in) > 1i32
+
+    if !is_root {
+        if b.is_repetition() || b.is_insufficient_material() {
+            return 0i32
+        }
+        if ply >= rakta.types.MAX_PLY - 1 {
+            return rakta.eval.evaluate(b, s.att)
+        }
+    }
+
+    let alpha = alpha_in
+    let beta = beta_in
+    if !is_root {
+        let mate_lo = -rakta.types.MATE_SCORE + ply.to_i32()
+        let mate_hi = rakta.types.MATE_SCORE - ply.to_i32() - 1i32
+        if mate_lo > alpha { alpha = mate_lo }
+        if mate_hi < beta { beta = mate_hi }
+        if alpha >= beta { return alpha }
+    }
+    let orig_alpha = alpha
+
+    let in_check = b.in_check(s.att, b.side)
+    let depth = depth_in
+    if in_check { depth += 1i32 }
+
+    // TT probe
+    let tte = s.tt.probe(b.hash)
+    let tt_hit = tte.key == b.hash
+    let tt_move = if tt_hit { rakta.types.Move { raw: tte.mv } } else { rakta.types.MOVE_NONE }
+    if tt_hit && !is_pv && !is_root && tte.depth.to_i32() >= depth {
+        let tt_score = rakta.tt.score_from_tt(tte.score, ply)
+        let bound = tte.meta & 3u8
+        if bound == rakta.tt.BOUND_EXACT { return tt_score }
+        if bound == rakta.tt.BOUND_LOWER && tt_score >= beta { return tt_score }
+        if bound == rakta.tt.BOUND_UPPER && tt_score <= alpha { return tt_score }
+    }
+
+    let static_eval = if in_check { -rakta.types.INF_SCORE } else { rakta.eval.evaluate(b, s.att) }
+    s.eval_stack[ply] = static_eval
+    let improving = !in_check
+        && ply >= 2
+        && s.eval_stack[ply - 2] > (-rakta.types.INF_SCORE + 1000i32)
+        && static_eval > s.eval_stack[ply - 2]
+
+    // Pre-move pruning (non-PV, not in check)
+    if !is_pv && !in_check {
+        // Reverse Futility Pruning
+        let rfp_margin = 80i32 * (depth - (if improving { 1i32 } else { 0i32 }))
+        if depth <= 6i32 && (static_eval - rfp_margin) >= beta && static_eval < rakta.types.MATE_THRESHOLD {
+            return static_eval
+        }
+
+        // Razoring
+        if depth <= 2i32 && (static_eval + 250i32 * depth) <= alpha {
+            let q = quiesce(mut s, mut b, alpha, beta, stop_req)
+            if q <= alpha { return q }
+        }
+
+        // Null Move Pruning
+        if do_null && depth >= 3i32 && static_eval >= beta && b.has_non_pawn_material(b.side) {
+            let extra = (static_eval - beta) / 200i32
+            let r = 3i32 + depth / 4i32 + (if extra > 3i32 { 3i32 } else { extra })
+            b.make_null_move(s.z)
+            let null_score = -negamax(mut s, mut b, -beta, -beta + 1i32, depth - r, rakta.types.MOVE_NONE, false, stop_req)
+            b.unmake_null_move()
+            if s.stop { return 0i32 }
+            if null_score >= beta {
+                return if null_score >= rakta.types.MATE_THRESHOLD { beta } else { null_score }
+            }
+        }
+    }
+
+    // Internal Iterative Reductions
+    if tt_move.is_none() && depth >= 4i32 {
+        depth -= 1i32
+    }
+
+    let list = rakta.types.MoveList.new()
+    rakta.movegen.generate_moves(b, s.att, mut list, false)
+    score_moves(s, b, mut list, tt_move, ply, prev_move)
+
+    let quiets = [rakta.types.MOVE_NONE; 256]
+    let quiet_cnt: u64 = 0
+
+    let legal_moves: u64 = 0
+    let best_score = -rakta.types.INF_SCORE
+    let best_move = rakta.types.MOVE_NONE
+
+    for i in 0..list.len {
+        let m = pick_best(mut list, i)
+        let is_quiet = !m.is_tactical()
+
+        // Late Move Pruning & Futility Pruning
+        if !is_root && !is_pv && !in_check && legal_moves > 0 && best_score > -rakta.types.MATE_THRESHOLD {
+            if is_quiet && depth <= 4i32 {
+                let lmp_limit = (3i32 + depth * depth) / (if improving { 1i32 } else { 2i32 })
+                if legal_moves.to_i32() >= lmp_limit { continue }
+            }
+            if is_quiet && depth <= 5i32 && (static_eval + 120i32 * depth) <= alpha {
+                continue
+            }
+        }
+
+        if !b.make_move(m, s.att, s.z, s.pt) { continue }
+        legal_moves += 1
+
+        let gives_check = b.in_check(s.att, b.side)
+        let new_depth = depth - 1i32
+        let score: i32 = 0i32
+
+        if legal_moves == 1 {
+            score = -negamax(mut s, mut b, -beta, -alpha, new_depth, m, true, stop_req)
+        } else {
+            let r: i32 = 0i32
+            if depth >= 3i32 && legal_moves >= 3 && is_quiet && !in_check && !gives_check {
+                r = lmr_reduction(s, depth, legal_moves)
+                if !is_pv { r += 1i32 }
+                if !improving { r += 1i32 }
+                if r > (new_depth - 1i32) { r = new_depth - 1i32 }
+                if r < 0i32 { r = 0i32 }
+            }
+
+            score = -negamax(mut s, mut b, -alpha - 1i32, -alpha, new_depth - r, m, true, stop_req)
+            if score > alpha && r > 0i32 {
+                score = -negamax(mut s, mut b, -alpha - 1i32, -alpha, new_depth, m, true, stop_req)
+            }
+            if score > alpha && score < beta {
+                score = -negamax(mut s, mut b, -beta, -alpha, new_depth, m, true, stop_req)
+            }
+        }
+
+        b.unmake_move(s.z, s.pt)
+        if s.stop { return 0i32 }
+
+        if score > best_score {
+            best_score = score
+            best_move = m
+
+            if score > alpha {
+                alpha = score
+
+                // Update PV
+                let base_pv = ply * rakta.types.MAX_PLY
+                let next_ply = ply + 1
+                s.pv_table[base_pv + ply] = m
+                if next_ply < rakta.types.MAX_PLY {
+                    let next_len = s.pv_len[next_ply]
+                    let next_base = next_ply * rakta.types.MAX_PLY
+                    for j in next_ply..next_len {
+                        s.pv_table[base_pv + j] = s.pv_table[next_base + j]
+                    }
+                    s.pv_len[ply] = next_len
+                } else {
+                    s.pv_len[ply] = ply + 1
+                }
+
+                if score >= beta {
+                    if is_quiet {
+                        // Killers
+                        if ply < rakta.types.MAX_PLY && s.killers[ply * 2].raw != m.raw {
+                            s.killers[ply * 2 + 1] = s.killers[ply * 2]
+                            s.killers[ply * 2] = m
+                        }
+                        // Countermove
+                        if prev_move.raw != 0u32 {
+                            let cm_idx = ((b.side ^ 1) << 11) | (prev_move.piece() << 6) | prev_move.to_sq()
+                            if cm_idx < 4096 { s.countermoves[cm_idx] = m }
+                        }
+                        // Gravity history
+                        let bonus = if depth * depth > 400i32 { 400i32 } else { depth * depth }
+                        s.update_history(b.side, m.from_sq(), m.to_sq(), bonus)
+                        for q in 0..quiet_cnt {
+                            let qm = quiets[q]
+                            s.update_history(b.side, qm.from_sq(), qm.to_sq(), -bonus)
+                        }
+                    }
+                    break
+                }
+            }
+        }
+
+        if is_quiet && quiet_cnt < 256 {
+            quiets[quiet_cnt] = m
+            quiet_cnt += 1
+        }
+    }
+
+    if legal_moves == 0 {
+        return if in_check { -rakta.types.MATE_SCORE + ply.to_i32() } else { 0i32 }
+    }
+    if !is_root && b.fifty >= 100u16 {
+        return 0i32
+    }
+
+    let bound = if best_score >= beta {
+        rakta.tt.BOUND_LOWER
+    } else if alpha > orig_alpha {
+        rakta.tt.BOUND_EXACT
+    } else {
+        rakta.tt.BOUND_UPPER
+    }
+    s.tt.store(b.hash, best_move, best_score, depth, bound, ply)
+    best_score
+}
+
+pub fn Search.think(
+    mut s: Search,
+    mut b: rakta.board.Board,
+    limits: SearchLimits,
+    stop_req: std.sync.Atomic<bool>,
+    print_uci: bool,
+) -> SearchResult needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    s.nodes = 0u64
+    s.seldepth = 0u64
+    s.stop = false
+    s.hard_ms = limits.hard_ms
+    s.max_nodes = limits.max_nodes
+    s.timer = std.time.Timer.start()
+    s.tt.new_search()
+    b.ply = 0
+    for i in 0..256 { s.killers[i] = rakta.types.MOVE_NONE }
+
+    let best_move = rakta.types.MOVE_NONE
+    let best_score = 0i32
+    let completed_depth = 0i32
+
+    let max_d = if limits.max_depth <= 0i32 { 64i32 } else if limits.max_depth > 64i32 { 64i32 } else { limits.max_depth }
+
+    for depth in 1..(max_d + 1) {
+        s.seldepth = 0u64
+        let score = 0i32
+
+        if depth < 4i32 {
+            score = negamax(mut s, mut b, -rakta.types.INF_SCORE, rakta.types.INF_SCORE, depth, rakta.types.MOVE_NONE, true, stop_req)
+        } else {
+            let delta = 25i32
+            let alpha = if (best_score - delta) < -rakta.types.INF_SCORE { -rakta.types.INF_SCORE } else { best_score - delta }
+            let beta = if (best_score + delta) > rakta.types.INF_SCORE { rakta.types.INF_SCORE } else { best_score + delta }
+
+            loop {
+                score = negamax(mut s, mut b, alpha, beta, depth, rakta.types.MOVE_NONE, true, stop_req)
+                if s.stop { break }
+                if score <= alpha {
+                    beta = (alpha + beta) / 2i32
+                    alpha = if (score - delta) < -rakta.types.INF_SCORE { -rakta.types.INF_SCORE } else { score - delta }
+                } else if score >= beta {
+                    beta = if (score + delta) > rakta.types.INF_SCORE { rakta.types.INF_SCORE } else { score + delta }
+                } else {
+                    break
+                }
+                delta += delta / 2i32 + 10i32
+                if delta >= 1000i32 {
+                    alpha = -rakta.types.INF_SCORE
+                    beta = rakta.types.INF_SCORE
+                }
+            }
+        }
+
+        if s.stop { break }
+
+        best_move = s.pv_table[0]
+        best_score = score
+        completed_depth = depth
+
+        if print_uci {
+            let elapsed = s.timer.elapsed_ms()
+            let t_ms = if elapsed == 0 { 1 } else { elapsed }
+            let nps = (s.nodes * 1000) / t_ms
+            let hf = s.tt.hashfull()
+
+            let score_str = if score > rakta.types.MATE_THRESHOLD {
+                let m = (rakta.types.MATE_SCORE - score + 1i32) / 2i32
+                "mate $m"
+            } else if score < -rakta.types.MATE_THRESHOLD {
+                let m = -(rakta.types.MATE_SCORE + score + 1i32) / 2i32
+                "mate $m"
+            } else {
+                "cp $score"
+            }
+
+            let pv_list = Vec.with_capacity(s.pv_len[0])
+            for i in 0..s.pv_len[0] {
+                pv_list.push(s.pv_table[i].to_uci())
+            }
+            let pv_str = std.text.join(pv_list, " ")
+            let line = if pv_str.is_empty() {
+                "info depth $depth seldepth ${s.seldepth} score $score_str nodes ${s.nodes} nps $nps hashfull $hf time $elapsed\n"
+            } else {
+                "info depth $depth seldepth ${s.seldepth} score $score_str nodes ${s.nodes} nps $nps hashfull $hf time $elapsed pv $pv_str\n"
+            }
+            std.sys.Stdio.write_out(line)?
+        }
+
+        // Soft time limit check after completing an iteration
+        if limits.soft_ms > 0 && s.timer.elapsed_ms() >= limits.soft_ms {
+            break
+        }
+        if (score > rakta.types.MATE_THRESHOLD || score < -rakta.types.MATE_THRESHOLD) && depth >= 4i32 {
+            break
+        }
+    }
+
+    // Fallback if stopped during depth 1
+    if best_move.is_none() {
+        let list = rakta.types.MoveList.new()
+        rakta.movegen.generate_moves(b, s.att, mut list, false)
+        for i in 0..list.len {
+            if b.make_move(list.moves[i], s.att, s.z, s.pt) {
+                best_move = list.moves[i]
+                b.unmake_move(s.z, s.pt)
+                break
+            }
+        }
+    }
+
+    SearchResult {
+        best_move: best_move,
+        score: best_score,
+        depth: completed_depth,
+        nodes: s.nodes,
+    }
+}
+
+test "search finds mate in 1 and mate in 2" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        let s = Search.new(4)
+        let b = rakta.board.Board.new(s.z, s.pt)
+        let stop_req = std.sync.Atomic.new(false)
+
+        // Mate in 1: White Qe1 -> Qe8#
+        b.set_fen("6k1/5ppp/8/8/8/8/5PPP/4Q1K1 w - - 0 1", s.z, s.pt)
+        let r1 = s.think(mut b, SearchLimits { max_depth: 4i32, soft_ms: 0, hard_ms: 0, max_nodes: 0 }, stop_req, false)?
+        assert r1.best_move.to_uci() == "e1e8"
+        assert r1.score > rakta.types.MATE_THRESHOLD
+
+        // Mate in 2: Legal's Mate style Nf6+ gxf6 Bxf7#
+        b.set_fen("r2qkb1r/pp2nppp/3p4/2pNN1B1/2BnP3/3P4/PPP2PPP/R2bK2R w KQkq - 0 1", s.z, s.pt)
+        let r2 = s.think(mut b, SearchLimits { max_depth: 6i32, soft_ms: 0, hard_ms: 0, max_nodes: 0 }, stop_req, false)?
+        assert r2.best_move.to_uci() == "d5f6"
+        assert r2.score > rakta.types.MATE_THRESHOLD
+    }
+}
+
+test "search avoids blunder and finds winning capture" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        let s = Search.new(4)
+        let b = rakta.board.Board.new(s.z, s.pt)
+        let stop_req = std.sync.Atomic.new(false)
+        b.set_fen("4k3/8/8/3q4/5N2/8/8/4K3 w - - 0 1", s.z, s.pt)
+        let r = s.think(mut b, SearchLimits { max_depth: 4i32, soft_ms: 0, hard_ms: 0, max_nodes: 0 }, stop_req, false)?
+        assert r.best_move.to_uci() == "f4d5"
+    }
+}

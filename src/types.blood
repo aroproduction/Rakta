@@ -1,0 +1,196 @@
+namespace rakta.types
+
+// Colors
+pub const WHITE: u64 = 0
+pub const BLACK: u64 = 1
+
+// Piece types
+pub const PAWN: u64 = 0
+pub const KNIGHT: u64 = 1
+pub const BISHOP: u64 = 2
+pub const ROOK: u64 = 3
+pub const QUEEN: u64 = 4
+pub const KING: u64 = 5
+pub const NO_PIECE: u64 = 6
+
+// Castling rights bitmask
+pub const CASTLE_WK: u8 = 1u8
+pub const CASTLE_WQ: u8 = 2u8
+pub const CASTLE_BK: u8 = 4u8
+pub const CASTLE_BQ: u8 = 8u8
+
+// Special square sentinel
+pub const NO_SQ: u64 = 64
+
+// Move flags (stored in bits 24..27 of Move.raw)
+pub const FLAG_NONE: u32 = 0u32
+pub const FLAG_DOUBLE_PUSH: u32 = 1u32
+pub const FLAG_KING_CASTLE: u32 = 2u32
+pub const FLAG_QUEEN_CASTLE: u32 = 3u32
+pub const FLAG_EP: u32 = 4u32
+
+// Search limits & scores
+pub const MAX_PLY: u64 = 128
+pub const MAX_MOVES: u64 = 256
+pub const INF_SCORE: i32 = 30000i32
+pub const MATE_SCORE: i32 = 29000i32
+pub const MATE_THRESHOLD: i32 = 28000i32
+
+@derive(Copy, Eq)
+pub struct Move {
+    pub raw: u32,
+}
+
+pub const MOVE_NONE: Move = Move { raw: 0u32 }
+
+@inline
+pub fn Move.make(
+    from: u64,
+    to: u64,
+    piece: u64,
+    captured: u64,
+    promo: u64,
+    flags: u32,
+) -> Move {
+    let raw: u32 = from.to_u32()
+        | (to.to_u32() << 6u32)
+        | (piece.to_u32() << 12u32)
+        | (captured.to_u32() << 16u32)
+        | (promo.to_u32() << 20u32)
+        | (flags << 24u32)
+    Move { raw: raw }
+}
+
+@inline
+pub fn Move.is_none(m: Move) -> bool { m.raw == 0u32 }
+
+@inline
+pub fn Move.from_sq(m: Move) -> u64 { (m.raw & 63u32).to_u64() }
+
+@inline
+pub fn Move.to_sq(m: Move) -> u64 { ((m.raw >> 6u32) & 63u32).to_u64() }
+
+@inline
+pub fn Move.piece(m: Move) -> u64 { ((m.raw >> 12u32) & 15u32).to_u64() }
+
+@inline
+pub fn Move.captured(m: Move) -> u64 { ((m.raw >> 16u32) & 15u32).to_u64() }
+
+@inline
+pub fn Move.promo(m: Move) -> u64 { ((m.raw >> 20u32) & 15u32).to_u64() }
+
+@inline
+pub fn Move.flags(m: Move) -> u32 { (m.raw >> 24u32) & 15u32 }
+
+@inline
+pub fn Move.is_capture(m: Move) -> bool { m.captured() != NO_PIECE }
+
+@inline
+pub fn Move.is_promo(m: Move) -> bool { m.promo() != NO_PIECE }
+
+@inline
+pub fn Move.is_ep(m: Move) -> bool { m.flags() == FLAG_EP }
+
+@inline
+pub fn Move.is_castle(m: Move) -> bool {
+    let f = m.flags()
+    f == FLAG_KING_CASTLE || f == FLAG_QUEEN_CASTLE
+}
+
+@inline
+pub fn Move.is_tactical(m: Move) -> bool {
+    m.captured() != NO_PIECE || m.promo() != NO_PIECE
+}
+
+pub fn Move.to_uci(m: Move) -> str {
+    if m.raw == 0u32 { return "0000" }
+    let f = m.from_sq()
+    let t = m.to_sq()
+    let files = "abcdefgh"
+    let ranks = "12345678"
+    let ff = f & 7
+    let fr = f >> 3
+    let tf = t & 7
+    let tr = t >> 3
+    let s = std.bytes.Bytes.with_capacity(5)
+    s.push_byte(files.byte(ff))
+    s.push_byte(ranks.byte(fr))
+    s.push_byte(files.byte(tf))
+    s.push_byte(ranks.byte(tr))
+    let p = m.promo()
+    if p != NO_PIECE {
+        let ch: u8 = match p {
+            KNIGHT => 'n',
+            BISHOP => 'b',
+            ROOK => 'r',
+            QUEEN => 'q',
+            _ => '?',
+        }
+        s.push_byte(ch)
+    }
+    s.to_str() catch { std.Malformed { .. } => "0000" }
+}
+
+pub struct MoveList {
+    pub moves: [Move; 256],
+    pub scores: [i32; 256],
+    pub len: u64,
+}
+
+pub fn MoveList.new() -> MoveList {
+    MoveList {
+        moves: [MOVE_NONE; 256],
+        scores: [0i32; 256],
+        len: 0,
+    }
+}
+
+@inline
+pub fn MoveList.push(mut list: MoveList, m: Move) {
+    if list.len < MAX_MOVES {
+        list.moves[list.len] = m
+        list.len += 1
+    }
+}
+
+@inline
+pub fn sq_file(sq: u64) -> u64 { sq & 7 }
+
+@inline
+pub fn sq_rank(sq: u64) -> u64 { sq >> 3 }
+
+@inline
+pub fn make_sq(file: u64, rank: u64) -> u64 { (rank << 3) | file }
+
+@inline
+pub fn sq_bit(sq: u64) -> u64 requires sq < 64 { 1u64 << sq }
+
+@inline
+pub fn flip_sq(sq: u64) -> u64 { sq ^ 56 }
+
+pub fn parse_sq(s: str) -> Option<u64> {
+    if s.len() < 2 { return .None }
+    let f = s.byte(0)
+    let r = s.byte(1)
+    if f < 'a' || f > 'h' || r < '1' || r > '8' { return .None }
+    let file = (f - 'a').to_u64()
+    let rank = (r - '1').to_u64()
+    .Some(make_sq(file, rank))
+}
+
+test "move packing and uci formatting" {
+    let m = Move.make(12, 28, PAWN, NO_PIECE, NO_PIECE, FLAG_DOUBLE_PUSH)
+    assert m.from_sq() == 12
+    assert m.to_sq() == 28
+    assert m.piece() == PAWN
+    assert !m.is_capture()
+    assert m.flags() == FLAG_DOUBLE_PUSH
+    assert m.to_uci() == "e2e4"
+
+    let promo = Move.make(52, 60, PAWN, ROOK, QUEEN, FLAG_NONE)
+    assert promo.is_capture()
+    assert promo.is_promo()
+    assert promo.captured() == ROOK
+    assert promo.to_uci() == "e7e8q"
+    assert parse_sq("e4") is .Some(28)
+}
