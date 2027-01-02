@@ -64,6 +64,10 @@ pub struct Search {
     pub pt: rakta.pesto.PestoTables,
     pub cuckoo: rakta.cuckoo.CuckooTable,
     pub tt: rakta.tt.TransTable,
+    pub nnue_net: rakta.nnue.NnueNet,
+    pub nnue_st: rakta.nnue.NnueState,
+    pub use_nnue: bool,
+    pub verify_nnue: bool,
     pub killers: [rakta.types.Move; 256],
     pub history: [i32; 8192],
     pub cap_hist: [i32; 4608],
@@ -111,6 +115,10 @@ pub fn Search.new(hash_mb: u64) -> Search {
         pt: pt,
         cuckoo: ct,
         tt: rakta.tt.TransTable.new(hash_mb),
+        nnue_net: rakta.nnue.NnueNet.empty(),
+        nnue_st: rakta.nnue.NnueState.new(),
+        use_nnue: true,
+        verify_nnue: false,
         killers: [rakta.types.MOVE_NONE; 256],
         history: [0i32; 8192],
         cap_hist: [0i32; 4608],
@@ -148,6 +156,31 @@ pub fn Search.clear_state(mut s: Search) {
     for i in 0..s.corr_pawn.len() { s.corr_pawn[i] = 0i32 }
     for i in 0..s.corr_np_w.len() { s.corr_np_w[i] = 0i32 }
     for i in 0..s.corr_np_b.len() { s.corr_np_b[i] = 0i32 }
+}
+
+pub fn Search.load_nnue(mut s: Search, path: str) -> bool needs { std.sys.Fs } {
+    if rakta.nnue.NnueNet.try_load(path) is .Some(net) {
+        s.nnue_net = net
+        s.nnue_st.init_finny(s.nnue_net)
+        s.clear_state()
+        true
+    } else {
+        false
+    }
+}
+
+@inline
+pub fn Search.eval_pos(mut s: Search, b: rakta.board.Board) -> i32 {
+    if s.use_nnue && s.nnue_net.loaded {
+        let sc = rakta.nnue.evaluate(s.nnue_net, mut s.nnue_st, b, b.ply)
+        if s.verify_nnue {
+            let dir = rakta.nnue.eval_direct(s.nnue_net, b)
+            assert sc == dir
+        }
+        sc
+    } else {
+        rakta.eval.evaluate(b, s.att)
+    }
 }
 
 @inline
@@ -446,7 +479,7 @@ fn quiesce(
     let ply = b.ply
     if ply > s.seldepth { s.seldepth = ply }
     if ply >= rakta.types.MAX_PLY - 1 {
-        return rakta.eval.evaluate(b, s.att)
+        return s.eval_pos(b)
     }
 
     let is_pv = (beta - alpha_in) > 1i32
@@ -469,7 +502,7 @@ fn quiesce(
     } else if tt_hit && tte.eval != rakta.tt.EVAL_NONE {
         tte.eval.to_i32()
     } else {
-        rakta.eval.evaluate(b, s.att)
+        s.eval_pos(b)
     }
     let static_eval = if in_check { -rakta.types.INF_SCORE } else { s.correct_eval(b, raw_eval) }
 
@@ -495,7 +528,9 @@ fn quiesce(
             }
         }
         let cp = b.side * 6 + m.piece()
+        let old_side = b.side
         if !b.make_move(m, s.att, s.z, s.pt) { continue }
+        if s.use_nnue && s.nnue_net.loaded { s.nnue_st.push_move(m, old_side, ply) }
         s.ply_cp[ply] = cp
         s.ply_to[ply] = m.to_sq()
         legal += 1
@@ -574,7 +609,7 @@ fn negamax(
             return 0i32
         }
         if ply >= rakta.types.MAX_PLY - 1 {
-            return rakta.eval.evaluate(b, s.att)
+            return s.eval_pos(b)
         }
         if !in_singular && alpha < 0i32 && s.cuckoo.has_upcoming_repetition(b, ply) {
             alpha = 0i32
@@ -610,7 +645,7 @@ fn negamax(
     } else if tt_hit && tte.eval != rakta.tt.EVAL_NONE {
         tte.eval.to_i32()
     } else {
-        rakta.eval.evaluate(b, s.att)
+        s.eval_pos(b)
     }
     let static_eval = if in_check { -rakta.types.INF_SCORE } else { s.correct_eval(b, raw_eval) }
 
@@ -640,6 +675,7 @@ fn negamax(
             let r = 3i32 + depth / 4i32 + (if extra > 3i32 { 3i32 } else { extra })
             s.ply_cp[ply] = 12u64
             b.make_null_move(s.z)
+            if s.use_nnue && s.nnue_net.loaded { s.nnue_st.push_null(ply) }
             let null_score = -negamax(mut s, mut b, -beta, -beta + 1i32, depth - r, SearchFlags { do_null: false, cut_node: !cut_node }, rakta.types.MOVE_NONE, stop_req)
             b.unmake_null_move()
             if s.stop { return 0i32 }
@@ -667,7 +703,9 @@ fn negamax(
                 let pm = pick_best(mut s.q_lists[ply], i)
                 if !rakta.movegen.see_ge(b, s.att, pm, pc_beta - static_eval) { continue }
                 let cp = b.side * 6 + pm.piece()
+                let old_side = b.side
                 if !b.make_move(pm, s.att, s.z, s.pt) { continue }
+                if s.use_nnue && s.nnue_net.loaded { s.nnue_st.push_move(pm, old_side, ply) }
                 s.ply_cp[ply] = cp
                 s.ply_to[ply] = pm.to_sq()
                 let q_sc = -quiesce(mut s, mut b, -pc_beta, -pc_beta + 1i32, stop_req)
@@ -766,7 +804,9 @@ fn negamax(
         }
 
         let cp = b.side * 6 + m.piece()
+        let old_side = b.side
         if !b.make_move(m, s.att, s.z, s.pt) { continue }
+        if s.use_nnue && s.nnue_net.loaded { s.nnue_st.push_move(m, old_side, ply) }
         s.ply_cp[ply] = cp
         s.ply_to[ply] = m.to_sq()
         legal_moves += 1
@@ -923,6 +963,9 @@ pub fn Search.think(
     s.timer = std.time.Timer.start()
     s.tt.new_search()
     b.ply = 0
+    if s.use_nnue && s.nnue_net.loaded {
+        s.nnue_st.reset_root(s.nnue_net, b)
+    }
     for i in 0..256 { s.killers[i] = rakta.types.MOVE_NONE }
 
     let best_move = rakta.types.MOVE_NONE
@@ -1080,5 +1123,33 @@ test "search avoids blunder and finds winning capture" {
         b.set_fen("4k3/8/8/3q4/5N2/8/8/4K3 w - - 0 1", s.z, s.pt)
         let r = s.think(mut b, SearchLimits { max_depth: 4i32, soft_ms: 0, hard_ms: 0, max_nodes: 0 }, stop_req, false)?
         assert r.best_move.to_uci() == "f4d5"
+    }
+}
+
+test "search nnue incremental matches direct across full search" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        let s = Search.new(4)
+        let rng = std.rand.seeded(777u64)
+        let l0w = Vec.with_capacity(rakta.nnue.INPUT_BUCKETS * 768 * rakta.nnue.HL_SIZE)
+        for _ in 0..(rakta.nnue.INPUT_BUCKETS * 768 * rakta.nnue.HL_SIZE) {
+            l0w.push((rng.below(127u64).to_i16()) - 63i16)
+        }
+        let l0b = Vec.filled(rakta.nnue.HL_SIZE, 5i16)
+        let l1w = Vec.with_capacity(rakta.nnue.OUTPUT_BUCKETS * 2 * rakta.nnue.HL_SIZE)
+        for _ in 0..(rakta.nnue.OUTPUT_BUCKETS * 2 * rakta.nnue.HL_SIZE) {
+            l1w.push((rng.below(127u64).to_i16()) - 63i16)
+        }
+        let l1b = Vec.filled(rakta.nnue.OUTPUT_BUCKETS, 10i16)
+        s.nnue_net = rakta.nnue.NnueNet { loaded: true, l0w: l0w, l0b: l0b, l1w: l1w, l1b: l1b }
+        s.nnue_st.init_finny(s.nnue_net)
+        s.verify_nnue = true
+
+        let b = rakta.board.Board.new(s.z, s.pt)
+        b.set_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", s.z, s.pt)
+        let stop_req = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move stop_req)
+        let _ = s.think(mut b, SearchLimits { max_depth: 5i32, soft_ms: 0, hard_ms: 0, max_nodes: 0 }, stop_req, false)?
+        b.set_fen("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", s.z, s.pt)
+        let _ = s.think(mut b, SearchLimits { max_depth: 5i32, soft_ms: 0, hard_ms: 0, max_nodes: 0 }, stop_req, false)?
     }
 }

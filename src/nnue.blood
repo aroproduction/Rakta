@@ -1,0 +1,625 @@
+namespace rakta.nnue
+
+pub const INPUT_BUCKETS: u64 = 4
+pub const HL_SIZE: u64 = 256
+pub const ACC_STRIDE: u64 = 512
+pub const HL_CHUNKS: u64 = 16
+pub const OUTPUT_BUCKETS: u64 = 8
+pub const FINNY_SLOTS: u64 = 16
+
+pub const QA: i16 = 255i16
+pub const QB: i16 = 64i16
+pub const SCALE: i32 = 400i32
+
+// Symmetric half-board (files a..d) king buckets per rank (0..7)
+const BUCKET_LAYOUT: [u64; 32] = [
+    0, 0, 1, 1,
+    2, 2, 2, 2,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+]
+
+@inline
+pub fn king_bucket(persp: u64, ksq: u64) -> u64 {
+    let p_sq = if persp == 0 { ksq } else { ksq ^ 56 }
+    let rank = p_sq >> 3
+    let file = p_sq & 7
+    let hfile = if file >= 4 { 7 - file } else { file }
+    BUCKET_LAYOUT[rank * 4 + hfile]
+}
+
+@inline
+pub fn king_bhm(persp: u64, ksq: u64) -> u64 {
+    let bucket = king_bucket(persp, ksq)
+    let hm = if (ksq & 7) >= 4 { 1 } else { 0 }
+    (bucket << 1) | hm
+}
+
+@inline
+pub fn feature_idx(persp: u64, bhm: u64, cp: u64, sq: u64) -> u64 {
+    let bucket = bhm >> 1
+    let hm = if (bhm & 1) != 0 { 7 } else { 0 }
+    let color = cp / 6
+    let piece = cp % 6
+    let c_off = if color == persp { 0 } else { 384 }
+    let sq_p = if persp == 0 { sq } else { sq ^ 56 }
+    bucket * 768 + c_off + piece * 64 + (sq_p ^ hm)
+}
+
+pub struct NnueNet {
+    pub loaded: bool,
+    pub l0w: Vec<i16>,
+    pub l0b: Vec<i16>,
+    pub l1w: Vec<i16>,
+    pub l1b: Vec<i16>,
+}
+
+pub fn NnueNet.empty() -> NnueNet {
+    NnueNet {
+        loaded: false,
+        l0w: Vec.new(),
+        l0b: Vec.new(),
+        l1w: Vec.new(),
+        l1b: Vec.new(),
+    }
+}
+
+@inline
+fn read_u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8u16)
+}
+
+@inline
+fn read_i16_le(bytes: [u8], at: u64) -> i16 {
+    read_u16_le(bytes, at).to_i16()
+}
+
+@inline
+fn read_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1].to_u32() << 8u32)
+        | (bytes[at + 2].to_u32() << 16u32)
+        | (bytes[at + 3].to_u32() << 24u32)
+}
+
+pub fn NnueNet.load_bytes(bytes: [u8]) -> Option<NnueNet> {
+    let l0w_len = INPUT_BUCKETS * 768 * HL_SIZE
+    let l0b_len = HL_SIZE
+    let l1w_len = OUTPUT_BUCKETS * 2 * HL_SIZE
+    let l1b_len = OUTPUT_BUCKETS
+    let expected = 16 + (l0w_len + l0b_len + l1w_len + l1b_len) * 2
+    if bytes.len() < expected {
+        return .None
+    }
+    // Header: "RKTN" + u32 version(1) + u16 ib(4) + u16 hl(512) + u16 ob(8) + u8 qa(255) + u8 qb(64)
+    if bytes[0] != 'R' || bytes[1] != 'K' || bytes[2] != 'T' || bytes[3] != 'N' {
+        return .None
+    }
+    if read_u32_le(bytes, 4) != 1u32 { return .None }
+    if read_u16_le(bytes, 8).to_u64() != INPUT_BUCKETS { return .None }
+    if read_u16_le(bytes, 10).to_u64() != HL_SIZE { return .None }
+    if read_u16_le(bytes, 12).to_u64() != OUTPUT_BUCKETS { return .None }
+
+    let off = 16
+    let l0w = Vec.with_capacity(l0w_len)
+    for _ in 0..l0w_len {
+        l0w.push(read_i16_le(bytes, off))
+        off += 2
+    }
+    let l0b = Vec.with_capacity(l0b_len)
+    for _ in 0..l0b_len {
+        l0b.push(read_i16_le(bytes, off))
+        off += 2
+    }
+    let l1w = Vec.with_capacity(l1w_len)
+    for _ in 0..l1w_len {
+        l1w.push(read_i16_le(bytes, off))
+        off += 2
+    }
+    let l1b = Vec.with_capacity(l1b_len)
+    for _ in 0..l1b_len {
+        l1b.push(read_i16_le(bytes, off))
+        off += 2
+    }
+    .Some(NnueNet {
+        loaded: true,
+        l0w: l0w,
+        l0b: l0b,
+        l1w: l1w,
+        l1b: l1b,
+    })
+}
+
+pub fn NnueNet.try_load(path: str) -> Option<NnueNet> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded(path, 67108864) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    NnueNet.load_bytes(raw.view_of())
+}
+
+@derive(Copy, Eq)
+pub struct AccDelta {
+    pub num_sub: u8,
+    pub num_add: u8,
+    pub sub_cp: [u8; 2],
+    pub sub_sq: [u8; 2],
+    pub add_cp: [u8; 2],
+    pub add_sq: [u8; 2],
+    pub refresh_w: bool,
+    pub refresh_b: bool,
+}
+
+pub fn AccDelta.empty() -> AccDelta {
+    AccDelta {
+        num_sub: 0u8,
+        num_add: 0u8,
+        sub_cp: [0u8; 2],
+        sub_sq: [0u8; 2],
+        add_cp: [0u8; 2],
+        add_sq: [0u8; 2],
+        refresh_w: false,
+        refresh_b: false,
+    }
+}
+
+pub struct NnueState {
+    pub accs: Vec<i16>,
+    pub ready_w: [bool; 128],
+    pub ready_b: [bool; 128],
+    pub deltas: [AccDelta; 128],
+    pub bhm_w: [u8; 128],
+    pub bhm_b: [u8; 128],
+    pub finny_acc: Vec<i16>,
+    pub finny_pcs: Vec<u64>,
+}
+
+pub fn NnueState.new() -> NnueState {
+    NnueState {
+        accs: Vec.filled(rakta.types.MAX_PLY * 2 * HL_SIZE, 0i16),
+        ready_w: [false; 128],
+        ready_b: [false; 128],
+        deltas: [AccDelta.empty(); 128],
+        bhm_w: [0u8; 128],
+        bhm_b: [0u8; 128],
+        finny_acc: Vec.filled(FINNY_SLOTS * HL_SIZE, 0i16),
+        finny_pcs: Vec.filled(FINNY_SLOTS * 12, 0u64),
+    }
+}
+
+pub fn NnueState.init_finny(mut st: NnueState, net: NnueNet) {
+    for i in 0..st.finny_pcs.len() {
+        st.finny_pcs[i] = 0u64
+    }
+    if !net.loaded { return }
+    for slot in 0..FINNY_SLOTS {
+        let base = slot * HL_SIZE
+        for k in 0..HL_SIZE {
+            st.finny_acc[base + k] = net.l0b[k]
+        }
+    }
+}
+
+@overflow(wrap)
+fn simd_add_feature(mut arr: [i16], dst_off: u64, weights: [i16], feat_off: u64) {
+    for c in 0..HL_CHUNKS {
+        let idx = c * 16
+        let a = std.simd.i16x16.load_slice(arr, dst_off + idx)
+        let w = std.simd.i16x16.load_slice(weights, feat_off + idx)
+        std.simd.i16x16.store_slice(std.simd.i16x16.wrapping_add(a, w), mut arr, dst_off + idx)
+    }
+}
+
+@overflow(wrap)
+fn simd_sub_feature(mut arr: [i16], dst_off: u64, weights: [i16], feat_off: u64) {
+    for c in 0..HL_CHUNKS {
+        let idx = c * 16
+        let a = std.simd.i16x16.load_slice(arr, dst_off + idx)
+        let w = std.simd.i16x16.load_slice(weights, feat_off + idx)
+        std.simd.i16x16.store_slice(std.simd.i16x16.wrapping_sub(a, w), mut arr, dst_off + idx)
+    }
+}
+
+@overflow(wrap)
+fn simd_apply_1_1(mut accs: [i16], dst_off: u64, src_off: u64, weights: [i16], s0: u64, a0: u64) {
+    for c in 0..HL_CHUNKS {
+        let idx = c * 16
+        let v = std.simd.i16x16.load_slice(accs, src_off + idx)
+        let ws0 = std.simd.i16x16.load_slice(weights, s0 + idx)
+        let wa0 = std.simd.i16x16.load_slice(weights, a0 + idx)
+        let r = std.simd.i16x16.wrapping_add(std.simd.i16x16.wrapping_sub(v, ws0), wa0)
+        std.simd.i16x16.store_slice(r, mut accs, dst_off + idx)
+    }
+}
+
+@overflow(wrap)
+fn simd_apply_2_1(mut accs: [i16], dst_off: u64, src_off: u64, weights: [i16], s0: u64, s1: u64, a0: u64) {
+    for c in 0..HL_CHUNKS {
+        let idx = c * 16
+        let v = std.simd.i16x16.load_slice(accs, src_off + idx)
+        let ws0 = std.simd.i16x16.load_slice(weights, s0 + idx)
+        let ws1 = std.simd.i16x16.load_slice(weights, s1 + idx)
+        let wa0 = std.simd.i16x16.load_slice(weights, a0 + idx)
+        let r1 = std.simd.i16x16.wrapping_sub(std.simd.i16x16.wrapping_sub(v, ws0), ws1)
+        let r = std.simd.i16x16.wrapping_add(r1, wa0)
+        std.simd.i16x16.store_slice(r, mut accs, dst_off + idx)
+    }
+}
+
+@overflow(wrap)
+fn simd_apply_2_2(mut accs: [i16], dst_off: u64, src_off: u64, weights: [i16], s0: u64, s1: u64, a0: u64, a1: u64) {
+    for c in 0..HL_CHUNKS {
+        let idx = c * 16
+        let v = std.simd.i16x16.load_slice(accs, src_off + idx)
+        let ws0 = std.simd.i16x16.load_slice(weights, s0 + idx)
+        let ws1 = std.simd.i16x16.load_slice(weights, s1 + idx)
+        let wa0 = std.simd.i16x16.load_slice(weights, a0 + idx)
+        let wa1 = std.simd.i16x16.load_slice(weights, a1 + idx)
+        let r1 = std.simd.i16x16.wrapping_sub(std.simd.i16x16.wrapping_sub(v, ws0), ws1)
+        let r = std.simd.i16x16.wrapping_add(std.simd.i16x16.wrapping_add(r1, wa0), wa1)
+        std.simd.i16x16.store_slice(r, mut accs, dst_off + idx)
+    }
+}
+
+@overflow(wrap)
+fn simd_copy_acc(mut dst: [i16], dst_off: u64, src: [i16], src_off: u64) {
+    for c in 0..HL_CHUNKS {
+        let idx = c * 16
+        let v = std.simd.i16x16.load_slice(src, src_off + idx)
+        std.simd.i16x16.store_slice(v, mut dst, dst_off + idx)
+    }
+}
+
+fn refresh_perspective_finny(
+    net: NnueNet,
+    mut st: NnueState,
+    b: rakta.board.Board,
+    persp: u64,
+    ply: u64,
+) {
+    let bhm = king_bhm(persp, b.king_sq(persp))
+    let slot = persp * 8 + bhm
+    let f_acc_off = slot * HL_SIZE
+    let f_pcs_off = slot * 12
+
+    for cp in 0..12 {
+        let old_bb = st.finny_pcs[f_pcs_off + cp]
+        let new_bb = b.pieces[cp]
+        let rem = old_bb & (~new_bb)
+        let add = new_bb & (~old_bb)
+        while rem != 0u64 {
+            let sq = std.u64.trailing_zeros(rem)
+            rem &= rem - 1u64
+            let feat = feature_idx(persp, bhm, cp, sq) * HL_SIZE
+            simd_sub_feature(mut st.finny_acc, f_acc_off, net.l0w, feat)
+        }
+        while add != 0u64 {
+            let sq = std.u64.trailing_zeros(add)
+            add &= add - 1u64
+            let feat = feature_idx(persp, bhm, cp, sq) * HL_SIZE
+            simd_add_feature(mut st.finny_acc, f_acc_off, net.l0w, feat)
+        }
+        st.finny_pcs[f_pcs_off + cp] = new_bb
+    }
+
+    let acc_off = ply * ACC_STRIDE + persp * HL_SIZE
+    simd_copy_acc(mut st.accs, acc_off, st.finny_acc, f_acc_off)
+    if persp == 0 {
+        st.bhm_w[ply] = bhm.to_u8()
+        st.ready_w[ply] = true
+    } else {
+        st.bhm_b[ply] = bhm.to_u8()
+        st.ready_b[ply] = true
+    }
+}
+
+pub fn NnueState.reset_root(mut st: NnueState, net: NnueNet, b: rakta.board.Board) {
+    if !net.loaded { return }
+    for p in 0..rakta.types.MAX_PLY {
+        st.ready_w[p] = false
+        st.ready_b[p] = false
+    }
+    refresh_perspective_finny(net, mut st, b, 0, 0)
+    refresh_perspective_finny(net, mut st, b, 1, 0)
+}
+
+pub fn NnueState.push_null(mut st: NnueState, ply: u64) {
+    let child = ply + 1
+    if child >= rakta.types.MAX_PLY { return }
+    st.ready_w[child] = false
+    st.ready_b[child] = false
+    st.deltas[child] = AccDelta.empty()
+    st.bhm_w[child] = st.bhm_w[ply]
+    st.bhm_b[child] = st.bhm_b[ply]
+}
+
+pub fn NnueState.push_move(mut st: NnueState, m: rakta.types.Move, side: u64, ply: u64) {
+    let child = ply + 1
+    if child >= rakta.types.MAX_PLY { return }
+    st.ready_w[child] = false
+    st.ready_b[child] = false
+
+    let from_sq = m.from_sq()
+    let to_sq = m.to_sq()
+    let piece = m.piece()
+    let d = AccDelta.empty()
+
+    d.num_sub = 1u8
+    d.sub_cp[0] = (side * 6 + piece).to_u8()
+    d.sub_sq[0] = from_sq.to_u8()
+
+    let dst_piece = if m.is_promo() { m.promo() } else { piece }
+    d.num_add = 1u8
+    d.add_cp[0] = (side * 6 + dst_piece).to_u8()
+    d.add_sq[0] = to_sq.to_u8()
+
+    if m.is_capture() {
+        let cap_sq = if m.is_ep() { to_sq ^ 8 } else { to_sq }
+        d.num_sub = 2u8
+        d.sub_cp[1] = ((side ^ 1) * 6 + m.captured()).to_u8()
+        d.sub_sq[1] = cap_sq.to_u8()
+    } else if m.is_castle() {
+        let r_from: u64 = if to_sq == 6 {
+            7u64
+        } else if to_sq == 2 {
+            0u64
+        } else if to_sq == 62 {
+            63u64
+        } else {
+            56u64
+        }
+        let r_to: u64 = if to_sq == 6 {
+            5u64
+        } else if to_sq == 2 {
+            3u64
+        } else if to_sq == 62 {
+            61u64
+        } else {
+            59u64
+        }
+        d.num_sub = 2u8
+        d.sub_cp[1] = (side * 6 + rakta.types.ROOK).to_u8()
+        d.sub_sq[1] = r_from.to_u8()
+        d.num_add = 2u8
+        d.add_cp[1] = (side * 6 + rakta.types.ROOK).to_u8()
+        d.add_sq[1] = r_to.to_u8()
+    }
+
+    if piece == rakta.types.KING {
+        let old_bhm = if side == 0 { st.bhm_w[ply].to_u64() } else { st.bhm_b[ply].to_u64() }
+        let new_bhm = king_bhm(side, to_sq)
+        if side == 0 {
+            st.bhm_w[child] = new_bhm.to_u8()
+            st.bhm_b[child] = st.bhm_b[ply]
+            d.refresh_w = old_bhm != new_bhm
+        } else {
+            st.bhm_w[child] = st.bhm_w[ply]
+            st.bhm_b[child] = new_bhm.to_u8()
+            d.refresh_b = old_bhm != new_bhm
+        }
+    } else {
+        st.bhm_w[child] = st.bhm_w[ply]
+        st.bhm_b[child] = st.bhm_b[ply]
+    }
+    st.deltas[child] = d
+}
+
+fn ensure_perspective_ready(
+    net: NnueNet,
+    mut st: NnueState,
+    b: rakta.board.Board,
+    persp: u64,
+    ply: u64,
+) {
+    let is_ready = if persp == 0 { st.ready_w[ply] } else { st.ready_b[ply] }
+    if is_ready { return }
+
+    let base = ply
+    let needs_refresh = false
+    while base > 0 {
+        let r = if persp == 0 { st.ready_w[base] } else { st.ready_b[base] }
+        if r { break }
+        let ref_flag = if persp == 0 { st.deltas[base].refresh_w } else { st.deltas[base].refresh_b }
+        if ref_flag {
+            needs_refresh = true
+            break
+        }
+        base -= 1
+    }
+
+    if needs_refresh {
+        refresh_perspective_finny(net, mut st, b, persp, ply)
+        return
+    }
+    let base_ready = if persp == 0 { st.ready_w[base] } else { st.ready_b[base] }
+    if !base_ready {
+        refresh_perspective_finny(net, mut st, b, persp, ply)
+        return
+    }
+
+    let bhm = if persp == 0 { st.bhm_w[ply].to_u64() } else { st.bhm_b[ply].to_u64() }
+    let p_off = persp * HL_SIZE
+
+    for step in (base + 1)..=ply {
+        let d = st.deltas[step]
+        let src_off = (step - 1) * ACC_STRIDE + p_off
+        let dst_off = step * ACC_STRIDE + p_off
+        if d.num_sub == 0u8 && d.num_add == 0u8 {
+            // Null move: direct copy
+            for c in 0..HL_CHUNKS {
+                let idx = c * 16
+                let v = std.simd.i16x16.load_slice(st.accs, src_off + idx)
+                std.simd.i16x16.store_slice(v, mut st.accs, dst_off + idx)
+            }
+        } else if d.num_sub == 1u8 && d.num_add == 1u8 {
+            let s0 = feature_idx(persp, bhm, d.sub_cp[0].to_u64(), d.sub_sq[0].to_u64()) * HL_SIZE
+            let a0 = feature_idx(persp, bhm, d.add_cp[0].to_u64(), d.add_sq[0].to_u64()) * HL_SIZE
+            simd_apply_1_1(mut st.accs, dst_off, src_off, net.l0w, s0, a0)
+        } else if d.num_sub == 2u8 && d.num_add == 1u8 {
+            let s0 = feature_idx(persp, bhm, d.sub_cp[0].to_u64(), d.sub_sq[0].to_u64()) * HL_SIZE
+            let s1 = feature_idx(persp, bhm, d.sub_cp[1].to_u64(), d.sub_sq[1].to_u64()) * HL_SIZE
+            let a0 = feature_idx(persp, bhm, d.add_cp[0].to_u64(), d.add_sq[0].to_u64()) * HL_SIZE
+            simd_apply_2_1(mut st.accs, dst_off, src_off, net.l0w, s0, s1, a0)
+        } else if d.num_sub == 2u8 && d.num_add == 2u8 {
+            let s0 = feature_idx(persp, bhm, d.sub_cp[0].to_u64(), d.sub_sq[0].to_u64()) * HL_SIZE
+            let s1 = feature_idx(persp, bhm, d.sub_cp[1].to_u64(), d.sub_sq[1].to_u64()) * HL_SIZE
+            let a0 = feature_idx(persp, bhm, d.add_cp[0].to_u64(), d.add_sq[0].to_u64()) * HL_SIZE
+            let a1 = feature_idx(persp, bhm, d.add_cp[1].to_u64(), d.add_sq[1].to_u64()) * HL_SIZE
+            simd_apply_2_2(mut st.accs, dst_off, src_off, net.l0w, s0, s1, a0, a1)
+        }
+        if persp == 0 {
+            st.ready_w[step] = true
+        } else {
+            st.ready_b[step] = true
+        }
+    }
+}
+
+@overflow(wrap)
+fn screlu_dot_simd(
+    accs: [i16],
+    stm_off: u64,
+    ntm_off: u64,
+    l1w: [i16],
+    w_stm_off: u64,
+    w_ntm_off: u64,
+) -> i32 {
+    let zero = std.simd.i16x16.splat(0i16)
+    let qa = std.simd.i16x16.splat(QA)
+    let v0 = std.simd.i32x8.splat(0i32)
+    let v1 = std.simd.i32x8.splat(0i32)
+
+    for c in 0..HL_CHUNKS {
+        let idx = c * 16
+        let a_s = std.simd.i16x16.load_slice(accs, stm_off + idx)
+        let cs = std.simd.i16x16.min(std.simd.i16x16.max(a_s, zero), qa)
+        let ws = std.simd.i16x16.load_slice(l1w, w_stm_off + idx)
+        v0 = std.simd.i32x8.wrapping_add(v0, std.simd.i16x16.madd(cs, cs * ws))
+
+        let a_n = std.simd.i16x16.load_slice(accs, ntm_off + idx)
+        let cn = std.simd.i16x16.min(std.simd.i16x16.max(a_n, zero), qa)
+        let wn = std.simd.i16x16.load_slice(l1w, w_ntm_off + idx)
+        v1 = std.simd.i32x8.wrapping_add(v1, std.simd.i16x16.madd(cn, cn * wn))
+    }
+
+    std.simd.i32x8.reduce_add(v0) + std.simd.i32x8.reduce_add(v1)
+}
+
+pub fn evaluate(
+    net: NnueNet,
+    mut st: NnueState,
+    b: rakta.board.Board,
+    ply: u64,
+) -> i32 {
+    let use_ply = if ply >= rakta.types.MAX_PLY { rakta.types.MAX_PLY - 1 } else { ply }
+    ensure_perspective_ready(net, mut st, b, 0, use_ply)
+    ensure_perspective_ready(net, mut st, b, 1, use_ply)
+
+    let piece_cnt = std.u64.popcount(b.all_occ)
+    let bucket = if piece_cnt <= 2 { 0 } else { (piece_cnt - 2) / 4 }
+    let ob = if bucket >= OUTPUT_BUCKETS { OUTPUT_BUCKETS - 1 } else { bucket }
+
+    let stm = b.side
+    let ntm = stm ^ 1
+    let stm_off = use_ply * ACC_STRIDE + stm * HL_SIZE
+    let ntm_off = use_ply * ACC_STRIDE + ntm * HL_SIZE
+    let w_stm_off = ob * ACC_STRIDE
+    let w_ntm_off = w_stm_off + HL_SIZE
+
+    let sum = screlu_dot_simd(st.accs, stm_off, ntm_off, net.l1w, w_stm_off, w_ntm_off)
+    let output = (sum / QA.to_i32() + net.l1b[ob].to_i32()) * SCALE / (QA.to_i32() * QB.to_i32())
+
+    // Fifty-move rule dampening near draw
+    let final_sc = if b.fifty > 20u16 {
+        (output * (200i32 - b.fifty.to_i32())) / 200i32
+    } else {
+        output
+    }
+    final_sc
+}
+
+pub fn eval_direct(net: NnueNet, b: rakta.board.Board) -> i32 {
+    let st = NnueState.new()
+    st.init_finny(net)
+    st.reset_root(net, b)
+    evaluate(net, mut st, b, 0)
+}
+
+test "nnue incremental accumulator and finny refresh match direct evaluation" {
+    let st_d = NnueState.new()
+    let att = rakta.attacks.Attacks.new()
+    let z = rakta.zobrist.Zobrist.new()
+    let pt = rakta.pesto.PestoTables.new()
+
+    // Synthetic deterministic weights in safe SCReLU range (|l1w| <= 127)
+    let l0w = Vec.with_capacity(INPUT_BUCKETS * 768 * HL_SIZE)
+    let rng = std.rand.seeded(123456789u64)
+    for _ in 0..(INPUT_BUCKETS * 768 * HL_SIZE) {
+        let v = (rng.below(127u64).to_i16()) - 63i16
+        l0w.push(v)
+    }
+    let l0b = Vec.with_capacity(HL_SIZE)
+    for i in 0..HL_SIZE {
+        l0b.push(((i % 31).to_i16()) - 10i16)
+    }
+    let l1w = Vec.with_capacity(OUTPUT_BUCKETS * 2 * HL_SIZE)
+    for _ in 0..(OUTPUT_BUCKETS * 2 * HL_SIZE) {
+        let v = (rng.below(127u64).to_i16()) - 63i16
+        l1w.push(v)
+    }
+    let l1b = Vec.with_capacity(OUTPUT_BUCKETS)
+    for i in 0..OUTPUT_BUCKETS {
+        l1b.push((i.to_i16()) * 20i16)
+    }
+    let net = NnueNet { loaded: true, l0w: l0w, l0b: l0b, l1w: l1w, l1b: l1b }
+
+    // Test FEN covering castling, promotions, captures, EP, and king mirror crossings
+    let b = rakta.board.Board.new(z, pt)
+    b.set_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", z, pt)
+    let st = NnueState.new()
+    st.init_finny(net)
+    st_d.init_finny(net)
+    st.reset_root(net, b)
+
+    let list = rakta.types.MoveList.new()
+    rakta.movegen.generate_moves(b, att, mut list, false)
+    let checked: u64 = 0
+    for i in 0..list.len {
+        let m = list.moves[i]
+        let old_side = b.side
+        if !b.make_move(m, att, z, pt) { continue }
+        st.push_move(m, old_side, 0)
+        // Skip calling evaluate on odd indices to test lazy multi-ply skipping!
+        if (checked & 1) == 0 {
+            let inc = evaluate(net, mut st, b, 1)
+            st_d.reset_root(net, b)
+            let dir = evaluate(net, mut st_d, b, 0)
+            assert inc == dir
+        }
+
+        // Go 1 ply deeper (lazy skipping ply 1 test too!)
+        if checked < 8 {
+            let l2 = rakta.types.MoveList.new()
+            rakta.movegen.generate_moves(b, att, mut l2, false)
+            for j in 0..l2.len {
+                if j % 5 == 0 {
+                    let m2 = l2.moves[j]
+                    let s2 = b.side
+                    if !b.make_move(m2, att, z, pt) { continue }
+                    st.push_move(m2, s2, 1)
+                    let inc2 = evaluate(net, mut st, b, 2)
+                    st_d.reset_root(net, b)
+                    let dir2 = evaluate(net, mut st_d, b, 0)
+                    assert inc2 == dir2
+                    b.unmake_move(z, pt)
+                }
+            }
+        }
+        b.unmake_move(z, pt)
+        checked += 1
+    }
+    assert checked > 20
+}

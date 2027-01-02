@@ -7,4 +7,6 @@
 *.o
 *.obj
 *.pgn
+*.nnue
+*.data
 /rakta

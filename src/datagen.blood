@@ -1,0 +1,316 @@
+namespace rakta.datagen
+
+@derive(Copy, Eq)
+struct Sample {
+    pub occ: u64,
+    pub pcs: [u8; 16],
+    pub score: i16,
+    pub stm: u8,
+    pub ksq: u8,
+    pub opp_ksq: u8,
+}
+
+@inline
+fn flip_bb(x: u64) -> u64 {
+    ((x & 0x00000000000000FFu64) << 56)
+        | ((x & 0x000000000000FF00u64) << 40)
+        | ((x & 0x0000000000FF0000u64) << 24)
+        | ((x & 0x00000000FF000000u64) << 8)
+        | ((x & 0x000000FF00000000u64) >> 8)
+        | ((x & 0x0000FF0000000000u64) >> 24)
+        | ((x & 0x00FF000000000000u64) >> 40)
+        | ((x & 0xFF00000000000000u64) >> 56)
+}
+
+fn capture_sample(b: rakta.board.Board, score_stm: i32) -> Sample {
+    let stm = b.side
+    let occ = if stm == 0 { b.all_occ } else { flip_bb(b.all_occ) }
+    let pcs = [0u8; 16]
+
+    let idx: u64 = 0
+    let tmp = occ
+    while tmp != 0u64 {
+        let sq = std.u64.trailing_zeros(tmp)
+        tmp &= tmp - 1u64
+        let orig_sq = if stm == 0 { sq } else { sq ^ 56 }
+        let cp = b.mailbox[orig_sq].to_u64()
+        let orig_color = cp / 6
+        let piece = cp % 6
+        let rel_color = if orig_color == stm { 0u64 } else { 1u64 }
+        let enc = ((rel_color << 3) | piece).to_u8()
+        let byte_idx = idx / 2
+        let shifted = if (idx & 1) == 0 { enc } else { (enc & 15u8) * 16u8 }
+        pcs[byte_idx] |= shifted
+        idx += 1
+    }
+
+    let ksq = if stm == 0 { b.king_sq(0) } else { b.king_sq(1) ^ 56 }
+    let opp_ksq = if stm == 0 { b.king_sq(1) ^ 56 } else { b.king_sq(0) }
+    let clamped = if score_stm > 30000i32 {
+        30000i16
+    } else if score_stm < -30000i32 {
+        -30000i16
+    } else {
+        score_stm.to_i16()
+    }
+
+    Sample {
+        occ: occ,
+        pcs: pcs,
+        score: clamped,
+        stm: stm.to_u8(),
+        ksq: ksq.to_u8(),
+        opp_ksq: opp_ksq.to_u8(),
+    }
+}
+
+fn push_bullet_record(mut out: std.bytes.Bytes, smp: Sample, white_wdl: u8) {
+    let res_stm: u8 = if smp.stm == 0u8 { white_wdl } else { 2u8 - white_wdl }
+    out.push_u64_le(smp.occ)
+    out.push_bytes(smp.pcs)
+    out.push_u16_le(smp.score.to_u16())
+    out.push_byte(res_stm)
+    out.push_byte(smp.ksq)
+    out.push_byte(smp.opp_ksq)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+}
+
+fn collect_legal_moves(
+    mut b: rakta.board.Board,
+    att: rakta.attacks.Attacks,
+    z: rakta.zobrist.Zobrist,
+    pt: rakta.pesto.PestoTables,
+    mut legal: rakta.types.MoveList,
+) {
+    let raw = rakta.types.MoveList.new()
+    rakta.movegen.generate_moves(b, att, mut raw, false)
+    legal.len = 0
+    for i in 0..raw.len {
+        let m = raw.moves[i]
+        if b.make_move(m, att, z, pt) {
+            b.unmake_move(z, pt)
+            legal.push(m)
+        }
+    }
+}
+
+fn flush_shard(
+    out_dir: str,
+    worker_id: u64,
+    shard_idx: u64,
+    mut buf: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if buf.is_empty() { return }
+    let fname = "w${worker_id}_s${shard_idx}.data"
+    let path = std.path.join(out_dir, fname)
+    std.sys.Fs.write_atomic(path, buf.view_of())?
+    buf.clear()
+}
+
+fn run_worker(
+    worker_id: u64,
+    games_target: u64,
+    nodes_per_move: u64,
+    seed: u64,
+    out_dir: str,
+    net_path: str,
+) -> u64 needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let s = rakta.search.Search.new(16)
+    if !net_path.is_empty() {
+        let _ = s.load_nnue(net_path)
+    }
+    let b = rakta.board.Board.new(s.z, s.pt)
+    let rng = std.rand.seeded(seed ^ (worker_id + 1).wrapping_mul(0x9E3779B97F4A7C15u64))
+    let stop_req = std.sync.Shared.new_atomic(false)
+    defer std.sync.Shared.release_atomic(move stop_req)
+
+    let legal = rakta.types.MoveList.new()
+    let game_samples: Vec<Sample> = Vec.with_capacity(256)
+    let buf = std.bytes.Bytes.with_capacity(1048576)
+    let shard_idx: u64 = 0
+    let total_positions: u64 = 0
+    let games_done: u64 = 0
+
+    let verify_lim = rakta.search.SearchLimits { max_depth: 10i32, soft_ms: 0u64, hard_ms: 0u64, max_nodes: 4000u64 }
+    let play_lim = rakta.search.SearchLimits { max_depth: 24i32, soft_ms: 0u64, hard_ms: 0u64, max_nodes: nodes_per_move }
+
+    while games_done < games_target {
+        b.set_fen(rakta.board.START_FEN, s.z, s.pt)
+        let rand_plies = 6 + rng.below(2)
+        let ok_open = for _ in 0..rand_plies {
+            collect_legal_moves(mut b, s.att, s.z, s.pt, mut legal)
+            if legal.len == 0 {
+                break false
+            }
+            let pick = rng.below(legal.len)
+            let _ = b.make_move(legal.moves[pick], s.att, s.z, s.pt)
+        } else {
+            true
+        }
+        if !ok_open { continue }
+
+        // Verify opening is non-terminal and reasonably balanced
+        s.clear_state()
+        let v_res = s.think(mut b, verify_lim, stop_req, false)?
+        if v_res.best_move.is_none() { continue }
+        if v_res.score > 300i32 || v_res.score < -300i32 { continue }
+
+        game_samples.clear()
+        let white_wdl: u8 = 1u8
+        let win_streak: u64 = 0
+        let loss_streak: u64 = 0
+        let draw_streak: u64 = 0
+        let gply: u64 = 0
+
+        loop {
+            if b.fifty >= 100u16 || b.is_insufficient_material() || b.is_repetition() || gply >= 320 {
+                white_wdl = 1u8
+                break
+            }
+            let res = s.think(mut b, play_lim, stop_req, false)?
+            let bm = res.best_move
+            if bm.is_none() {
+                if b.in_check(s.att, b.side) {
+                    white_wdl = if b.side == rakta.types.WHITE { 0u8 } else { 2u8 }
+                } else {
+                    white_wdl = 1u8
+                }
+                break
+            }
+            if res.score >= 28000i32 {
+                white_wdl = if b.side == rakta.types.WHITE { 2u8 } else { 0u8 }
+                break
+            }
+            if res.score <= -28000i32 {
+                white_wdl = if b.side == rakta.types.WHITE { 0u8 } else { 2u8 }
+                break
+            }
+
+            let abs_sc = if res.score < 0i32 { -res.score } else { res.score }
+            let white_sc = if b.side == rakta.types.WHITE { res.score } else { -res.score }
+            if white_sc >= 1600i32 {
+                win_streak += 1
+                loss_streak = 0
+            } else if white_sc <= -1600i32 {
+                loss_streak += 1
+                win_streak = 0
+            } else {
+                win_streak = 0
+                loss_streak = 0
+            }
+            if gply >= 60 && abs_sc <= 12i32 {
+                draw_streak += 1
+            } else {
+                draw_streak = 0
+            }
+
+            // Record filtered quiet non-check positions (~50% decorrelated subsample)
+            let in_chk = b.in_check(s.att, b.side)
+            if gply >= 2 && !in_chk && !bm.is_capture() && !bm.is_promo() && abs_sc < 2500i32 && (rng.next() & 1u64) == 0u64 {
+                game_samples.push(capture_sample(b, res.score))
+            }
+
+            if win_streak >= 4 {
+                white_wdl = 2u8
+                break
+            }
+            if loss_streak >= 4 {
+                white_wdl = 0u8
+                break
+            }
+            if draw_streak >= 6 {
+                white_wdl = 1u8
+                break
+            }
+
+            let _ = b.make_move(bm, s.att, s.z, s.pt)
+            gply += 1
+        }
+
+        for k in 0..game_samples.len() {
+            push_bullet_record(mut buf, game_samples[k], white_wdl)
+            total_positions += 1
+        }
+        games_done += 1
+
+        if buf.len() >= 1048576 {
+            flush_shard(out_dir, worker_id, shard_idx, mut buf)?
+            shard_idx += 1
+        }
+    }
+    flush_shard(out_dir, worker_id, shard_idx, mut buf)?
+    total_positions
+}
+
+pub fn run_datagen(
+    out_dir: str,
+    total_games: u64,
+    threads: u64,
+    nodes_per_move: u64,
+    seed: u64,
+    net_path: str,
+) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(out_dir)? {
+        std.sys.Fs.create_dir(out_dir)?
+    }
+    let n_threads = if threads < 1 { 1 } else if threads > 32 { 32 } else { threads }
+    let t0 = std.time.Timer.start()
+    std.sys.Stdio.write_out("rakta datagen: out=$out_dir games=$total_games threads=$n_threads nodes=$nodes_per_move seed=$seed\n")?
+
+    let per_worker = (total_games + n_threads - 1) / n_threads
+    let counts = Vec.with_capacity(n_threads)
+    scope {
+        let handles: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.new_linear()
+        for wid in 0..n_threads {
+            let h = fork {
+                run_worker(wid, per_worker, nodes_per_move, seed, out_dir, net_path) catch {
+                    std.sys.IoError { .. } => 0u64,
+                }
+            }
+            handles.push_linear(move h)
+        }
+        handles.drain_with { move h =>
+            let cnt = std.tasks.Task.join_ok(move h)
+            counts.push(cnt)
+        }
+    }
+
+    let total_pos: u64 = 0
+    for i in 0..counts.len() {
+        total_pos += counts[i]
+    }
+    let ms = t0.elapsed_ms()
+    let t = if ms == 0 { 1 } else { ms }
+    let pps = (total_pos * 1000) / t
+    std.sys.Stdio.write_out("datagen done: positions=$total_pos time=${ms}ms pos/s=$pps\n")?
+}
+
+test "datagen bulletformat 32-byte record layout for both white and black stm" {
+    let z = rakta.zobrist.Zobrist.new()
+    let pt = rakta.pesto.PestoTables.new()
+    let b = rakta.board.Board.new(z, pt)
+
+    // White to move in startpos: white score +150, result = White Win (2)
+    let sw = capture_sample(b, 150i32)
+    assert sw.stm == 0u8
+    assert sw.ksq == 4u8
+    // Black king at e8 (sq 60) ^ 56 == 4
+    assert sw.opp_ksq == 4u8
+
+    let buf = std.bytes.Bytes.new()
+    push_bullet_record(mut buf, sw, 2u8)
+    assert buf.len() == 32
+
+    // After e2e4 (black to move): black king becomes STM ksq (4), white king becomes opp_ksq (4)
+    b.set_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1", z, pt)
+    let sb = capture_sample(b, -40i32)
+    assert sb.stm == 1u8
+    assert sb.ksq == 4u8
+    assert sb.opp_ksq == 4u8
+    push_bullet_record(mut buf, sb, 2u8)
+    assert buf.len() == 64
+    // Second record result byte (offset 32 + 26 = 58) must be 0 (Black loses when White wins!)
+    assert buf.view_of()[58] == 0u8
+}

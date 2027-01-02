@@ -168,30 +168,70 @@ fn compute_limits(b: rakta.board.Board, tokens: [str]) -> rakta.search.SearchLim
     rakta.search.SearchLimits { max_depth: max_depth, soft_ms: 0, hard_ms: 0, max_nodes: max_nodes }
 }
 
-fn handle_setoption(mut s: rakta.search.Search, tokens: [str]) {
+fn auto_load_nnue(mut s: rakta.search.Search) needs { std.sys.Fs, std.sys.Env } {
+    if s.load_nnue("rakta.nnue") { return }
+    if std.os.argv0_bytes() is .Some(raw_exe) {
+        let exe_res: Result<str, std.Malformed> = try raw_exe.view_of().to_vec().to_str()
+        if exe_res is .Ok(exe_str) {
+            if !exe_str.is_empty() {
+                let norm = std.path.normalize(exe_str.replace("\\", "/"))
+                let dir_res: Result<str, NotFound> = try std.path.parent(norm)
+                if dir_res is .Ok(dir) {
+                    let candidate = std.path.join(dir, "rakta.nnue")
+                    let _ = s.load_nnue(candidate)
+                }
+            }
+        }
+    }
+}
+
+fn handle_setoption(mut s: rakta.search.Search, tokens: [str]) needs { std.sys.Fs } {
     let i: u64 = 1
-    let name = ""
-    let value = ""
+    let name_buf = std.bytes.Bytes.with_capacity(32)
+    let val_buf = std.bytes.Bytes.with_capacity(64)
+    let in_name = false
+    let in_val = false
     while i < tokens.len() {
-        if tokens[i] == "name" && i + 1 < tokens.len() {
-            name = tokens[i + 1]
-            i += 2
-        } else if tokens[i] == "value" && i + 1 < tokens.len() {
-            value = tokens[i + 1]
-            i += 2
+        let tok = tokens[i]
+        if tok == "name" {
+            in_name = true
+            in_val = false
+            i += 1
+        } else if tok == "value" {
+            in_name = false
+            in_val = true
+            i += 1
+        } else if in_name {
+            if !name_buf.is_empty() { name_buf.push_byte(' ') }
+            name_buf.push_str(tok)
+            i += 1
+        } else if in_val {
+            if !val_buf.is_empty() { val_buf.push_byte(' ') }
+            val_buf.push_str(tok)
+            i += 1
         } else {
             i += 1
         }
     }
+    let name_res: Result<str, std.Malformed> = try name_buf.to_str()
+    let val_res: Result<str, std.Malformed> = try val_buf.to_str()
+    let .Ok(name) = name_res else { return }
+    let .Ok(value) = val_res else { return }
     if name == "Hash" || name == "hash" {
         let mb = parse_u64_or(value, 64)
         let clamped = if mb < 1 { 1 } else if mb > 1024 { 1024 } else { mb }
         s.tt.resize(clamped)
+    } else if name == "UseNNUE" {
+        s.use_nnue = (value == "true" || value == "1")
+        s.clear_state()
+    } else if name == "EvalFile" && !value.is_empty() {
+        let _ = s.load_nnue(value)
     }
 }
 
-pub fn run_bench(depth: i32) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn run_bench(depth: i32) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let s = rakta.search.Search.new(16)
+    auto_load_nnue(mut s)
     let b = rakta.board.Board.new(s.z, s.pt)
     let stop_req = std.sync.Shared.new_atomic(false)
     defer std.sync.Shared.release_atomic(move stop_req)
@@ -233,8 +273,9 @@ fn split_tokens(line: str) -> Vec<str> {
     out_toks
 }
 
-pub fn uci_loop() needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn uci_loop() needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let s = rakta.search.Search.new(64)
+    auto_load_nnue(mut s)
     let b = rakta.board.Board.new(s.z, s.pt)
     let stop_req = std.sync.Shared.new_atomic(false)
     defer std.sync.Shared.release_atomic(move stop_req)
@@ -287,10 +328,12 @@ pub fn uci_loop() needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails 
 
             let cmd = tokens[0]
             if cmd == "uci" {
-                out("id name Rakta 0.3\n")?
+                out("id name Rakta 0.3.1\n")?
                 out("id author Aritra\n")?
                 out("option name Hash type spin default 64 min 1 max 1024\n")?
                 out("option name Threads type spin default 1 min 1 max 1\n")?
+                out("option name EvalFile type string default rakta.nnue\n")?
+                out("option name UseNNUE type check default true\n")?
                 out("uciok\n")?
             } else if cmd == "isready" {
                 out("readyok\n")?
@@ -317,7 +360,10 @@ pub fn uci_loop() needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails 
                 let d = if tokens.len() > 1 { parse_i64_or(tokens[1], 7).to_i32() } else { 7i32 }
                 run_bench(d)?
             } else if cmd == "eval" {
-                let sc = rakta.eval.evaluate(b, s.att)
+                if s.use_nnue && s.nnue_net.loaded {
+                    s.nnue_st.reset_root(s.nnue_net, b)
+                }
+                let sc = s.eval_pos(b)
                 out("eval: $sc cp\n")?
             } else if cmd == "quit" {
                 break

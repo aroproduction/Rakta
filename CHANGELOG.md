@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.1] - 2027-01-02
+
+Phase 3 Gen-1 pure-Blood SIMD NNUE & self-play `datagen` pipeline.
+
+### Added & Changed
+- **Pure-Blood `std.simd` NNUE (`src/nnue.blood`):** Implemented `(768x4 -> 256)x2 -> 8` perspective SCReLU inference (`QA=255`, `QB=64`, `SCALE=400`, symmetric half-board king buckets with horizontal mirroring, 8 material output buckets), lazy per-ply accumulator stack, and 16-slot Finny refresh cache
+- **Multi-Threaded Self-Play `datagen` (`src/datagen.blood`):** Added `rakta datagen` exporting 32-byte `BulletFormat` positions using `std.tasks.PoolTasks` and generated `4,592,322` balanced, decorrelated self-play positions trained via [Bullet](https://github.com/jw1912/bullet) on CUDA
+- **UCI & Build Upgrades:** Added `EvalFile` and `UseNNUE` UCI options (`rakta.nnue` auto-loaded from executable directory with HCE fallback), normalized `--lto thin` builds (`bench 10` = `367,585` nodes), and verified dual Windows + Linux (`x86_64`) builds
+- **Documentation & Testing:** Refocused `README.md` around architecture, UCI options, CLI utilities, and Windows/Linux build instructions; excluded Spike 1.4 from test suites due to illegal PV output (`nm`); verified `10+0.1` gauntlet scores (`67.5%` vs Fridolin 4.00, `50.0%` vs Cheers 1.0.0, `61.25%` combined over `Rakta 0.3` across 40 games)
+
 ## [0.3] - 2027-01-01
 
 Phase 2 classical evaluation, hashing, and Texel-tuning upgrade (`~2880–2940` Elo estimate at `10+0.1`, tying **Spike 1.4** at `50.0%` and scoring `60.0%` vs `v0.2` / `62.5%` vs **Fridolin 4.00** / `37.5%` vs **Cheers 1.0.0**).
