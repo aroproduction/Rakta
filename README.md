@@ -23,7 +23,7 @@
 - **Fail-Soft Negamax PVS** with Iterative Deepening and **Aspiration Windows**
 - **Staged MovePicker & History:** `TT Move -> Good Captures -> Quiets -> Bad Captures`, `is_pseudo_legal` TT move validation, **Continuation History** (1, 2, and 4 plies back), **Capture History**, Killer Moves, and Gravity History with fail-low malus
 - **Cache-Line Bucketed Transposition Table:** 4-slot 64-byte buckets with 32-bit key verification, depth + age replacement, cached raw `static_eval`, and `tt_pv` tracking
-- **3-Source Correction History:** Residual correction tables indexed by `pawn_hash` and per-side `nonpawn_hash` adjusting raw static evaluations in search without polluting TT entries
+- **4-Source Correction History:** Residual correction tables indexed by `pawn_hash`, per-side `nonpawn_hash`, and `[prev_piece][prev_to][curr_piece][curr_to]` continuation pairs (`corr_cont`), adjusting raw static evaluations in search without polluting TT entries; paired with `ply - 2` / `ply - 4` improving heuristics
 - **Selectivity & Pruning:**
   - **Singular Extensions** (single, double, negative extensions, and multi-cut)
   - **ProbCut** (shallow capture verification pruning)
@@ -37,7 +37,7 @@
 - **Pure-Blood SIMD NNUE (`RKTN` v1):**
   - Perspective `(768x4 -> 256)x2 -> 8` architecture with symmetric half-board king buckets, horizontal mirroring, 8 material output buckets, and **SCReLU** activation (`QA = 255`, `QB = 64`, `SCALE = 400`)
   - Implemented natively via `std.simd.i16x16` (`madd`, `wrapping_add`, `wrapping_sub`) with a lazy per-ply accumulator stack and Finny cache refreshes
-  - Self-contained training data pipeline (`datagen` exporting 32-byte `BulletFormat` self-play records) trained from scratch with [Bullet](https://github.com/jw1912/bullet)
+  - Self-contained training data pipeline (`datagen` exporting 32-byte `BulletFormat` self-play records), trained in Gen-2 on a mixed corpus of `6.94M` positions (`clean` + `1.28M` Gen-1 self-play) with [Bullet](https://github.com/jw1912/bullet) on CUDA
 - **Classical HCE Fallback (`UseNNUE = false`):**
   - Tapered PeSTO MG/EG tables plus Texel-tuned structural terms (bishop pair, doubled/isolated/protected/phalanx/backward pawns, passed pawn king-distance and free-stop bonuses, outposts, bad bishop penalty, threats, quadratic king safety, opposite-colored bishop EG scaling, and 50-move dampening)
 
@@ -63,6 +63,29 @@ Place `rakta.nnue` in the same directory as the binary (or set `EvalFile` via UC
 ./rakta perft 6                                   # Startpos perft(6) node verification & NPS
 ./rakta datagen ./data 50000 12 4000 20270101     # Self-play BulletFormat (.data) generation
 ```
+
+---
+
+## Testing & Rating
+
+> [!NOTE]
+> Rakta is not yet listed on public rating lists such as CCRL or CEGT. The figures below come from local `cutechess-cli` + `bayeselo` benchmarks (1 thread, `Hash=32`, `8moves_v3.pgn`, `concurrency 8` on Ryzen 7 7840HS) and include standard small-sample variance (`±55–79` Elo).
+
+- **Engine Benchmark (`./rakta bench 10`):** `375,189` nodes
+- **`v0.3.2` Self-Play Progression (`tc=10+0.1`, 40 games each):**
+  - Gen-2 NNUE (`mixed_gen2_train.data`, `wdl=0.18`) vs `v0.3.1`: `13-8-19` (`56.3%`, `+43.7 ± 79.4` Elo)
+  - `v0.3.2` (`corr_cont` + `ply-4 improving`) vs Gen-2 NNUE baseline: `12-5-23` (`58.8%`, `+61.4 ± 70.7` Elo)
+- **CCRL Anchor Calibration (`tc=30+0`s sudden death, 80 games vs CCRL 40/15 1CPU anchors):**
+
+| Opponent | CCRL 40/15 | Score (`W-L-D`) | Win% | Notes |
+|---|---:|---:|---:|---|
+| [Cheers 1.0.0](https://github.com/algorimos/cheers) | 3024 | `6-9-5` | `42.5%` | — |
+| [Wahoo v4.0.0](https://github.com/spamdrew128/Wahoo) | 3059 | `5-10-5` | `37.5%` | includes `2` `30+0` time forfeits |
+| [Bit-Genie 9](https://github.com/Aryan1508/Bit-Genie) | 3097 | `3-15-2` | `20.0%` | — |
+| [Simbelmyne 1.10.0](https://github.com/sroelants/simbelmyne) | 3192 | `1-18-1` | `7.5%` | — |
+| **Combined (`Rakta 0.3.2`)** | **3093 mean** | **`15-52-13`** | **`26.9%`** | **BayesElo `~2911`** (`-182` vs field mean) |
+
+Across `v0.3.1` (`18-48-14`, `~2948`) and `v0.3.2` (`15-52-13`, `~2911`) at `30+0`s, Rakta calibrates in the **`~2910–2950` Elo** range against CCRL 3024–3192 anchors.
 
 ---
 

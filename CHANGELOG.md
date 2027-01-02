@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.2] - 2027-01-02
+
+Phase 3 Gen-2 self-play NNUE, 4-source continuation correction history, and `30+0`s CCRL calibration.
+
+### Added & Changed
+- **Gen-2 Mixed Self-Play NNUE (`rakta.nnue`):** Generated `1,375,574` quiet self-play positions (`30,000` `Rakta 0.3.1` games at `2,500` nodes/move) via `rakta datagen`, mixed `2x` `1,275,574` Gen-2 positions with `4,392,322` Gen-1 clean positions (`6,943,470` total), and trained `(768x4 -> 256)x2 -> 8` (`SCALE=400`, `wdl=0.18`, `24` superbatches) — scoring `13-8-19` (`+43.7 ± 79.4` Elo, `86.2%` LOS) over `v0.3.1` in `10+0.1` self-play
+- **Continuation Correction History & `ply-4` Improving (`src/search.blood`):** Added `16,384`-entry 4th correction history table `corr_cont` indexed by `(prev_piece, prev_to, curr_piece, curr_to)` alongside `ply - 4` improving fallback when `ply - 2` static eval is unavailable — scoring `12-5-23` (`+61.4 ± 70.7` Elo, `95.5%` LOS) over the Gen-2 NNUE baseline in `10+0.1` self-play
+- **CCRL Calibration & Documentation (`README.md`):** Added a `Testing & Rating` section summarizing `bench 10` (`375,189` nodes), self-play gains, and `30+0`s calibration matches (`15-52-13`, `26.9%`, BayesElo `~2911`) against CCRL 40/15 anchors (`Cheers 1.0.0`, `Wahoo v4.0.0`, `Bit-Genie 9`, `Simbelmyne 1.10.0`)
+
 ## [0.3.1] - 2027-01-02
 
 Phase 3 Gen-1 pure-Blood SIMD NNUE & self-play `datagen` pipeline.

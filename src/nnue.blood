@@ -281,7 +281,7 @@ fn refresh_perspective_finny(
     ply: u64,
 ) {
     let bhm = king_bhm(persp, b.king_sq(persp))
-    let slot = persp * 8 + bhm
+    let slot = persp * (INPUT_BUCKETS * 2) + bhm
     let f_acc_off = slot * HL_SIZE
     let f_pcs_off = slot * 12
 
